@@ -129,7 +129,6 @@ def main() -> int:
     window.overlay_toggled.connect(set_overlay_visible)
     window.overlay_sync_needed.connect(sync_overlay)
     window.overlay_pos_saved.connect(overlay.apply_saved_layout)
-    window.overlay_topmost_changed.connect(overlay.set_topmost)
     window.alarm_triggered.connect(
         lambda msg: tray.showMessage(APP_NAME, msg, QSystemTrayIcon.MessageIcon.Information, 5000)
     )

@@ -9,6 +9,7 @@ venv/
 # Local user data, notes, logs, and settings
 storage/*.json
 storage/*.log
+storage/shortcut_icons/
 
 # IDE / OS
 .vscode/

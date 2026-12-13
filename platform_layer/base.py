@@ -77,17 +77,6 @@ class HealthReport:
     issues: tuple[str, ...]
 
 
-@dataclass(slots=True, frozen=True)
-class DriverCheckResult:
-    """Offline PnP driver health/versions + online Windows Update driver scan."""
-
-    key_drivers: tuple[str, ...]
-    problem_devices: tuple[str, ...]
-    pending_updates: tuple[str, ...]
-    online_checked: bool
-    online_error: str = ""
-
-
 class SystemBackend(ABC):
     """Cross-platform contract for OS-level operations."""
 
@@ -152,10 +141,6 @@ class SystemBackend(ABC):
         """Return top memory-consuming processes as (name, ram_mb)."""
 
     @abstractmethod
-    def check_drivers(self) -> DriverCheckResult:
-        """Inspect installed component drivers, device errors, and Windows Update driver updates."""
-
-    @abstractmethod
     def full_shutdown(self) -> CommandResult:
         """Trigger a full OS shutdown bypassing Fast Startup to reset uptime."""
 
@@ -186,3 +171,35 @@ class SystemBackend(ABC):
     @abstractmethod
     def set_startup_enabled(self, enabled: bool, launch_cmd: str) -> CommandResult:
         """Enable or disable launch on OS login."""
+
+    @abstractmethod
+    def list_top_ram_processes(self, limit: int = 8) -> list[tuple[int, str, float]]:
+        """Return top memory-consuming processes as (pid, name, ram_mb)."""
+
+    @abstractmethod
+    def find_port_processes(self, port: int) -> list[tuple[int, str, str]]:
+        """Return processes bound to the given port as (pid, name, status)."""
+
+    @abstractmethod
+    def kill_process(self, pid: int) -> CommandResult:
+        """Terminate a process by PID."""
+
+    @abstractmethod
+    def list_fixed_drives(self) -> list[str]:
+        """Return mounted fixed drive roots (e.g., ['C:\\\\', 'D:\\\\'])."""
+
+    @abstractmethod
+    def find_largest_files(self, roots: list[str], limit: int = 12) -> list[tuple[str, int]]:
+        """Scan roots and return up to limit largest files as (path, size_bytes)."""
+
+    @abstractmethod
+    def get_last_large_files(self) -> list[tuple[str, int]]:
+        """Return results from the most recent find_largest_files scan."""
+
+    @abstractmethod
+    def reveal_in_explorer(self, path: str) -> CommandResult:
+        """Open the OS file manager highlighting the specified file."""
+
+    @abstractmethod
+    def delete_file(self, path: str) -> CommandResult:
+        """Permanently delete a single file."""

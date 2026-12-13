@@ -15,7 +15,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
-    QScrollArea,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
@@ -239,6 +238,9 @@ class PerformanceMonitorPage(QWidget):
 
     unit_feedback = Signal(object)
     action_requested = Signal(str, object)
+    ram_inspect_requested = Signal()
+    port_check_requested = Signal()
+    disk_scan_requested = Signal()
 
     def __init__(
         self,
@@ -298,15 +300,10 @@ class PerformanceMonitorPage(QWidget):
         layout.addLayout(hdr_row)
         layout.addWidget(self._telemetry_lbl)
 
-        scroll = QScrollArea(self)
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setStyleSheet(f"QScrollArea {{ background: {BG_DARK}; border: none; }}")
-
-        self._grid_host = QWidget(scroll)
+        self._grid_host = QWidget(self)
         self._grid_host.setStyleSheet(f"background: {BG_DARK};")
         host_lay = QVBoxLayout(self._grid_host)
-        host_lay.setContentsMargins(0, 0, 6, 6)
+        host_lay.setContentsMargins(0, 4, 0, 4)
         host_lay.setSpacing(14)
 
         self._grid = QGridLayout()
@@ -348,8 +345,8 @@ class PerformanceMonitorPage(QWidget):
         self._two_col: bool | None = None
         self.set_two_columns(True)
 
-        scroll.setWidget(self._grid_host)
-        layout.addWidget(scroll, 1)
+        layout.addWidget(self._grid_host)
+        layout.addStretch(1)
 
         self.setStyleSheet(
             f"""
@@ -434,6 +431,7 @@ class PerformanceMonitorPage(QWidget):
         clean_lay.setSpacing(10)
         clean_lay.addWidget(self._make_btn("Clean Temp Files (Confirm)", "clean_temp"))
         clean_lay.addWidget(self._make_btn("Empty Recycle Bin (Confirm)", "empty_recycle_bin"))
+        clean_lay.addWidget(make_button(clean_box, "Large File Finder", self.disk_scan_requested.emit))
         clean_lay.addWidget(self._make_btn("Flush DNS Cache (Confirm)", "flush_dns"))
 
         fs_row = QHBoxLayout()
@@ -451,8 +449,8 @@ class PerformanceMonitorPage(QWidget):
         diag_lay = QVBoxLayout(diag_box)
         diag_lay.setSpacing(8)
         diag_lay.addWidget(self._make_btn("Run Health Scan", "health_scan", primary=True))
-        diag_lay.addWidget(self._make_btn("Check Component Drivers", "driver_check"))
-        diag_lay.addWidget(self._make_btn("Top RAM Consumers", "ram_consumers"))
+        diag_lay.addWidget(make_button(diag_box, "Top RAM Consumers", self.ram_inspect_requested.emit))
+        diag_lay.addWidget(make_button(diag_box, "Check Port", self.port_check_requested.emit))
         diag_lay.addStretch(1)
 
         maint_box = QGroupBox("Windows Maintenance Tools", parent)

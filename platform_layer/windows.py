@@ -2,6 +2,7 @@
 
 import ctypes
 from ctypes import wintypes
+import heapq
 import os
 from pathlib import Path
 import re
@@ -15,7 +16,6 @@ import psutil
 
 from platform_layer.base import (
     CommandResult,
-    DriverCheckResult,
     ExplorerVisibility,
     HealthReport,
     PowerPlan,
@@ -202,6 +202,9 @@ def _write_explorer_dword(value_name: str, value: int) -> CommandResult:
 class WindowsBackend(SystemBackend):
     """Windows implementation of SystemBackend."""
 
+    def __init__(self) -> None:
+        self._last_large_files: list[tuple[str, int]] = []
+
     def get_system_pulse(self) -> SystemPulse:
         cpu = psutil.cpu_percent(interval=0.1)
         mem = psutil.virtual_memory()
@@ -359,74 +362,123 @@ class WindowsBackend(SystemBackend):
         )
 
     def get_top_ram_processes(self, limit: int = 4) -> list[tuple[str, float]]:
-        items: list[tuple[str, float]] = []
-        for proc in psutil.process_iter(["name", "memory_info"]):
+        return [(name, mb) for _pid, name, mb in self.list_top_ram_processes(limit)]
+
+    def list_top_ram_processes(self, limit: int = 8) -> list[tuple[int, str, float]]:
+        items: list[tuple[int, str, float]] = []
+        for proc in psutil.process_iter(["pid", "name", "memory_info"]):
             try:
                 info = proc.info
                 mem_info = info.get("memory_info")
                 if mem_info:
-                    items.append((str(info.get("name") or "unknown"), round(mem_info.rss / (1024**2), 1)))
+                    items.append(
+                        (
+                            int(info["pid"]),
+                            str(info.get("name") or "unknown"),
+                            round(mem_info.rss / (1024**2), 1),
+                        )
+                    )
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 continue
-        items.sort(key=lambda x: x[1], reverse=True)
+        items.sort(key=lambda x: x[2], reverse=True)
         return items[:limit]
 
-    def check_drivers(self) -> DriverCheckResult:
-        ps_script = r"""
-$ErrorActionPreference = 'SilentlyContinue'
-Get-PnpDevice -PresentOnly | Where-Object { $_.Status -ne 'OK' } | Select-Object -First 8 | ForEach-Object {
-    "PROB|$($_.FriendlyName) ($($_.Status))"
-}
-Get-CimInstance Win32_PnPSignedDriver |
-    Where-Object { $_.DeviceClass -in 'DISPLAY','NET','MEDIA','DISKDRIVE' -and $_.DriverVersion -and $_.DeviceName } |
-    Sort-Object DeviceClass, DeviceName -Unique |
-    Select-Object -First 8 | ForEach-Object {
-        $dt = if ($_.DriverDate) { $_.DriverDate.ToString('yyyy-MM-dd') } else { 'unknown' }
-        "DRV|$($_.DeviceClass): $($_.DeviceName) | v$($_.DriverVersion) ($dt)"
-    }
-try {
-    $sess = New-Object -ComObject Microsoft.Update.Session
-    $searcher = $sess.CreateUpdateSearcher()
-    $res = $searcher.Search("IsInstalled=0 and Type='Driver'")
-    "ONLINE_OK|$($res.Updates.Count)"
-    foreach ($u in $res.Updates) {
-        "UPD|$($u.Title)"
-    }
-} catch {
-    "ONLINE_ERR|$($_.Exception.Message)"
-}
-"""
-        cmd_res = run_command(["powershell", "-NoProfile", "-Command", ps_script], timeout=35.0)
-        key_drivers: list[str] = []
-        problem_devices: list[str] = []
-        pending_updates: list[str] = []
-        online_checked = False
-        online_error = ""
+    def find_port_processes(self, port: int) -> list[tuple[int, str, str]]:
+        found: dict[int, tuple[int, str, str]] = {}
+        try:
+            conns = psutil.net_connections(kind="inet")
+        except (psutil.AccessDenied, OSError):
+            return []
+        for conn in conns:
+            if not conn.laddr or conn.laddr.port != port or not conn.pid:
+                continue
+            pid = int(conn.pid)
+            if pid in found:
+                continue
+            try:
+                name = psutil.Process(pid).name()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                name = "unknown"
+            found[pid] = (pid, name, str(conn.status or "ACTIVE"))
+        return list(found.values())
 
-        if cmd_res.timed_out:
-            online_error = "Driver check timed out."
-        elif not cmd_res.ok and not cmd_res.stdout:
-            online_error = cmd_res.stderr or "PowerShell query failed."
-        else:
-            for line in cmd_res.stdout.splitlines():
-                if line.startswith("PROB|"):
-                    problem_devices.append(line[5:].strip())
-                elif line.startswith("DRV|"):
-                    key_drivers.append(line[4:].strip())
-                elif line.startswith("ONLINE_OK|"):
-                    online_checked = True
-                elif line.startswith("UPD|"):
-                    pending_updates.append(line[4:].strip())
-                elif line.startswith("ONLINE_ERR|"):
-                    online_error = line[11:].strip()
+    def kill_process(self, pid: int) -> CommandResult:
+        try:
+            proc = psutil.Process(int(pid))
+            name = proc.name()
+            proc.terminate()
+            try:
+                proc.wait(timeout=3.0)
+            except psutil.TimeoutExpired:
+                proc.kill()
+            return CommandResult(returncode=0, stdout=f"Terminated {name} (PID {pid}).", stderr="")
+        except psutil.NoSuchProcess:
+            return CommandResult(returncode=1, stdout="", stderr=f"Process {pid} is no longer running.")
+        except psutil.AccessDenied as exc:
+            return CommandResult(returncode=5, stdout="", stderr=str(exc), permission_denied=True)
+        except OSError as exc:
+            return CommandResult(returncode=-1, stdout="", stderr=str(exc))
 
-        return DriverCheckResult(
-            key_drivers=tuple(key_drivers),
-            problem_devices=tuple(problem_devices),
-            pending_updates=tuple(pending_updates),
-            online_checked=online_checked,
-            online_error=online_error,
-        )
+    def list_fixed_drives(self) -> list[str]:
+        drives: list[str] = []
+        for part in psutil.disk_partitions(all=False):
+            if "cdrom" in part.opts.lower():
+                continue
+            if part.mountpoint and os.path.exists(part.mountpoint):
+                drives.append(part.mountpoint)
+        return drives
+
+    def find_largest_files(self, roots: list[str], limit: int = 12) -> list[tuple[str, int]]:
+        top_heap: list[tuple[int, str]] = []
+        stack = [r for r in roots if r and os.path.exists(r)]
+        seen_dirs: set[str] = set()
+        while stack:
+            cur = stack.pop()
+            norm = os.path.normcase(os.path.abspath(cur))
+            if norm in seen_dirs:
+                continue
+            seen_dirs.add(norm)
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(entry.path)
+                            elif entry.is_file(follow_symlinks=False):
+                                size = entry.stat(follow_symlinks=False).st_size
+                                if len(top_heap) < limit:
+                                    heapq.heappush(top_heap, (size, entry.path))
+                                elif size > top_heap[0][0]:
+                                    heapq.heapreplace(top_heap, (size, entry.path))
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+        results = [(p, sz) for sz, p in sorted(top_heap, reverse=True)]
+        self._last_large_files = results
+        return results
+
+    def get_last_large_files(self) -> list[tuple[str, int]]:
+        return list(self._last_large_files)
+
+    def reveal_in_explorer(self, path: str) -> CommandResult:
+        try:
+            subprocess.Popen(["explorer", f"/select,{os.path.normpath(path)}"])
+            return CommandResult(returncode=0, stdout=path, stderr="")
+        except OSError as exc:
+            return CommandResult(returncode=-1, stdout="", stderr=str(exc))
+
+    def delete_file(self, path: str) -> CommandResult:
+        try:
+            os.remove(path)
+            self._last_large_files = [(p, sz) for p, sz in self._last_large_files if p != path]
+            return CommandResult(returncode=0, stdout=f"Deleted {path}", stderr="")
+        except PermissionError as exc:
+            return CommandResult(returncode=5, stdout="", stderr=str(exc), permission_denied=True)
+        except OSError as exc:
+            return CommandResult(returncode=-1, stdout="", stderr=str(exc))
 
     def full_shutdown(self) -> CommandResult:
         return run_command(["shutdown", "/s", "/t", "5"])
@@ -462,6 +514,67 @@ try {
         except OSError as exc:
             return CommandResult(returncode=-1, stdout="", stderr=str(exc))
 
+    def list_fixed_drives(self) -> list[str]:
+        drives: list[str] = []
+        for part in psutil.disk_partitions(all=False):
+            if "cdrom" in part.opts.lower():
+                continue
+            if part.mountpoint and os.path.exists(part.mountpoint):
+                drives.append(part.mountpoint)
+        return drives
+
+    def find_largest_files(self, roots: list[str], limit: int = 12) -> list[tuple[str, int]]:
+        top_heap: list[tuple[int, str]] = []
+        stack = [r for r in roots if r and os.path.exists(r)]
+        seen_dirs: set[str] = set()
+        while stack:
+            cur = stack.pop()
+            norm = os.path.normcase(os.path.abspath(cur))
+            if norm in seen_dirs:
+                continue
+            seen_dirs.add(norm)
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(entry.path)
+                            elif entry.is_file(follow_symlinks=False):
+                                size = entry.stat(follow_symlinks=False).st_size
+                                if len(top_heap) < limit:
+                                    heapq.heappush(top_heap, (size, entry.path))
+                                elif size > top_heap[0][0]:
+                                    heapq.heapreplace(top_heap, (size, entry.path))
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+        results = [(p, sz) for sz, p in sorted(top_heap, reverse=True)]
+        self._last_large_files = results
+        return results
+
+    def get_last_large_files(self) -> list[tuple[str, int]]:
+        return list(self._last_large_files)
+
+    def reveal_in_explorer(self, path: str) -> CommandResult:
+        try:
+            subprocess.Popen(["explorer", f"/select,{os.path.normpath(path)}"])
+            return CommandResult(returncode=0, stdout=path, stderr="")
+        except OSError as exc:
+            return CommandResult(returncode=-1, stdout="", stderr=str(exc))
+
+    def delete_file(self, path: str) -> CommandResult:
+        try:
+            os.remove(path)
+            self._last_large_files = [(p, sz) for p, sz in self._last_large_files if p != path]
+            return CommandResult(returncode=0, stdout=f"Deleted {path}", stderr="")
+        except PermissionError as exc:
+            return CommandResult(returncode=5, stdout="", stderr=str(exc), permission_denied=True)
+        except OSError as exc:
+            return CommandResult(returncode=-1, stdout="", stderr=str(exc))
+
     def get_startup_enabled(self) -> bool:
         try:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_STARTUP_KEY, 0, winreg.KEY_READ) as key:
@@ -487,6 +600,67 @@ try {
                 stdout=f"Startup={'enabled' if enabled else 'disabled'}",
                 stderr="",
             )
+        except OSError as exc:
+            return CommandResult(returncode=-1, stdout="", stderr=str(exc))
+
+    def list_fixed_drives(self) -> list[str]:
+        drives: list[str] = []
+        for part in psutil.disk_partitions(all=False):
+            if "cdrom" in part.opts.lower():
+                continue
+            if part.mountpoint and os.path.exists(part.mountpoint):
+                drives.append(part.mountpoint)
+        return drives
+
+    def find_largest_files(self, roots: list[str], limit: int = 12) -> list[tuple[str, int]]:
+        top_heap: list[tuple[int, str]] = []
+        stack = [r for r in roots if r and os.path.exists(r)]
+        seen_dirs: set[str] = set()
+        while stack:
+            cur = stack.pop()
+            norm = os.path.normcase(os.path.abspath(cur))
+            if norm in seen_dirs:
+                continue
+            seen_dirs.add(norm)
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(entry.path)
+                            elif entry.is_file(follow_symlinks=False):
+                                size = entry.stat(follow_symlinks=False).st_size
+                                if len(top_heap) < limit:
+                                    heapq.heappush(top_heap, (size, entry.path))
+                                elif size > top_heap[0][0]:
+                                    heapq.heapreplace(top_heap, (size, entry.path))
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+        results = [(p, sz) for sz, p in sorted(top_heap, reverse=True)]
+        self._last_large_files = results
+        return results
+
+    def get_last_large_files(self) -> list[tuple[str, int]]:
+        return list(self._last_large_files)
+
+    def reveal_in_explorer(self, path: str) -> CommandResult:
+        try:
+            subprocess.Popen(["explorer", f"/select,{os.path.normpath(path)}"])
+            return CommandResult(returncode=0, stdout=path, stderr="")
+        except OSError as exc:
+            return CommandResult(returncode=-1, stdout="", stderr=str(exc))
+
+    def delete_file(self, path: str) -> CommandResult:
+        try:
+            os.remove(path)
+            self._last_large_files = [(p, sz) for p, sz in self._last_large_files if p != path]
+            return CommandResult(returncode=0, stdout=f"Deleted {path}", stderr="")
+        except PermissionError as exc:
+            return CommandResult(returncode=5, stdout="", stderr=str(exc), permission_denied=True)
         except OSError as exc:
             return CommandResult(returncode=-1, stdout="", stderr=str(exc))
 
@@ -510,6 +684,67 @@ try {
         except OSError as exc:
             return CommandResult(returncode=-1, stdout="", stderr=str(exc))
 
+    def list_fixed_drives(self) -> list[str]:
+        drives: list[str] = []
+        for part in psutil.disk_partitions(all=False):
+            if "cdrom" in part.opts.lower():
+                continue
+            if part.mountpoint and os.path.exists(part.mountpoint):
+                drives.append(part.mountpoint)
+        return drives
+
+    def find_largest_files(self, roots: list[str], limit: int = 12) -> list[tuple[str, int]]:
+        top_heap: list[tuple[int, str]] = []
+        stack = [r for r in roots if r and os.path.exists(r)]
+        seen_dirs: set[str] = set()
+        while stack:
+            cur = stack.pop()
+            norm = os.path.normcase(os.path.abspath(cur))
+            if norm in seen_dirs:
+                continue
+            seen_dirs.add(norm)
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(entry.path)
+                            elif entry.is_file(follow_symlinks=False):
+                                size = entry.stat(follow_symlinks=False).st_size
+                                if len(top_heap) < limit:
+                                    heapq.heappush(top_heap, (size, entry.path))
+                                elif size > top_heap[0][0]:
+                                    heapq.heapreplace(top_heap, (size, entry.path))
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+        results = [(p, sz) for sz, p in sorted(top_heap, reverse=True)]
+        self._last_large_files = results
+        return results
+
+    def get_last_large_files(self) -> list[tuple[str, int]]:
+        return list(self._last_large_files)
+
+    def reveal_in_explorer(self, path: str) -> CommandResult:
+        try:
+            subprocess.Popen(["explorer", f"/select,{os.path.normpath(path)}"])
+            return CommandResult(returncode=0, stdout=path, stderr="")
+        except OSError as exc:
+            return CommandResult(returncode=-1, stdout="", stderr=str(exc))
+
+    def delete_file(self, path: str) -> CommandResult:
+        try:
+            os.remove(path)
+            self._last_large_files = [(p, sz) for p, sz in self._last_large_files if p != path]
+            return CommandResult(returncode=0, stdout=f"Deleted {path}", stderr="")
+        except PermissionError as exc:
+            return CommandResult(returncode=5, stdout="", stderr=str(exc), permission_denied=True)
+        except OSError as exc:
+            return CommandResult(returncode=-1, stdout="", stderr=str(exc))
+
     def get_startup_enabled(self) -> bool:
         try:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_STARTUP_KEY, 0, winreg.KEY_READ) as key:
@@ -535,5 +770,66 @@ try {
                 stdout=f"Startup={'enabled' if enabled else 'disabled'}",
                 stderr="",
             )
+        except OSError as exc:
+            return CommandResult(returncode=-1, stdout="", stderr=str(exc))
+
+    def list_fixed_drives(self) -> list[str]:
+        drives: list[str] = []
+        for part in psutil.disk_partitions(all=False):
+            if "cdrom" in part.opts.lower():
+                continue
+            if part.mountpoint and os.path.exists(part.mountpoint):
+                drives.append(part.mountpoint)
+        return drives
+
+    def find_largest_files(self, roots: list[str], limit: int = 12) -> list[tuple[str, int]]:
+        top_heap: list[tuple[int, str]] = []
+        stack = [r for r in roots if r and os.path.exists(r)]
+        seen_dirs: set[str] = set()
+        while stack:
+            cur = stack.pop()
+            norm = os.path.normcase(os.path.abspath(cur))
+            if norm in seen_dirs:
+                continue
+            seen_dirs.add(norm)
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(entry.path)
+                            elif entry.is_file(follow_symlinks=False):
+                                size = entry.stat(follow_symlinks=False).st_size
+                                if len(top_heap) < limit:
+                                    heapq.heappush(top_heap, (size, entry.path))
+                                elif size > top_heap[0][0]:
+                                    heapq.heapreplace(top_heap, (size, entry.path))
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+        results = [(p, sz) for sz, p in sorted(top_heap, reverse=True)]
+        self._last_large_files = results
+        return results
+
+    def get_last_large_files(self) -> list[tuple[str, int]]:
+        return list(self._last_large_files)
+
+    def reveal_in_explorer(self, path: str) -> CommandResult:
+        try:
+            subprocess.Popen(["explorer", f"/select,{os.path.normpath(path)}"])
+            return CommandResult(returncode=0, stdout=path, stderr="")
+        except OSError as exc:
+            return CommandResult(returncode=-1, stdout="", stderr=str(exc))
+
+    def delete_file(self, path: str) -> CommandResult:
+        try:
+            os.remove(path)
+            self._last_large_files = [(p, sz) for p, sz in self._last_large_files if p != path]
+            return CommandResult(returncode=0, stdout=f"Deleted {path}", stderr="")
+        except PermissionError as exc:
+            return CommandResult(returncode=5, stdout="", stderr=str(exc), permission_denied=True)
         except OSError as exc:
             return CommandResult(returncode=-1, stdout="", stderr=str(exc))

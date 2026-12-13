@@ -124,25 +124,13 @@ class DesktopOverlayWidget(QWidget):
 
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
-        self._apply_window_flags(self._settings.get_overlay_topmost())
-        self.apply_saved_layout()
-
-    def set_topmost(self, topmost: bool) -> None:
-        self._settings.set_overlay_topmost(topmost)
-        self._apply_window_flags(topmost)
-
-    def _apply_window_flags(self, topmost: bool) -> None:
-        was_visible = self.isVisible()
-        flags = (
+        self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.Tool
             | Qt.WindowType.WindowTransparentForInput
+            | Qt.WindowType.WindowStaysOnTopHint
         )
-        if topmost:
-            flags |= Qt.WindowType.WindowStaysOnTopHint
-        self.setWindowFlags(flags)
-        if was_visible:
-            self.show()
+        self.apply_saved_layout()
 
     def apply_saved_layout(self) -> None:
         self.refresh_content()

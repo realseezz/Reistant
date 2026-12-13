@@ -2,8 +2,8 @@
 
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QIcon, QPixmap
+from PySide6.QtCore import QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QIcon, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
@@ -207,8 +207,15 @@ class CustomFolderShortcutsWidget(QFrame):
         plus_idx = len(items)
         self._grid.addWidget(self._build_plus_tile(), plus_idx // _GRID_COLS, plus_idx % _GRID_COLS)
 
-    def _build_plus_tile(self) -> QPushButton:
-        btn = QPushButton("+", self._grid_host)
+    def _build_plus_tile(self) -> QWidget:
+        wrap = QWidget(self._grid_host)
+        wrap.setFixedWidth(_TILE_SIZE + 6)
+        wlay = QVBoxLayout(wrap)
+        wlay.setContentsMargins(0, 0, 0, 0)
+        wlay.setSpacing(4)
+        wlay.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
+
+        btn = QPushButton("+", wrap)
         btn.setFixedSize(_TILE_SIZE, _TILE_SIZE)
         btn.setToolTip("Add folder shortcut")
         btn.setStyleSheet(
@@ -228,10 +235,45 @@ class CustomFolderShortcutsWidget(QFrame):
             """
         )
         btn.clicked.connect(self._on_add_clicked)
-        return btn
+
+        cap = QLabel("Add", wrap)
+        cap.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        cap.setStyleSheet(f"color: {TEXT_MUTED}; background: transparent; border: none; font-size: 11px;")
+        wlay.addWidget(btn)
+        wlay.addWidget(cap)
+        return wrap
+
+    @staticmethod
+    def _rounded_square_pixmap(src: QPixmap, size: int, radius: int = 11) -> QPixmap:
+        scaled = src.scaled(
+            size,
+            size,
+            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        cx = max(0, (scaled.width() - size) // 2)
+        cy = max(0, (scaled.height() - size) // 2)
+        cropped = scaled.copy(cx, cy, size, size)
+        out = QPixmap(size, size)
+        out.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(out)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(0, 0, size, size), radius, radius)
+        painter.setClipPath(path)
+        painter.drawPixmap(0, 0, cropped)
+        painter.end()
+        return out
 
     def _build_shortcut_tile(self, name: str, target: str, icon_path: str) -> QWidget:
-        tile = QPushButton(self._grid_host)
+        wrap = QWidget(self._grid_host)
+        wrap.setFixedWidth(_TILE_SIZE + 6)
+        wlay = QVBoxLayout(wrap)
+        wlay.setContentsMargins(0, 0, 0, 0)
+        wlay.setSpacing(4)
+        wlay.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
+
+        tile = QPushButton(wrap)
         tile.setFixedSize(_TILE_SIZE, _TILE_SIZE)
         tile.setToolTip(f"{name}\n{target}\n(Right-click to edit or remove)")
         tile.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -245,20 +287,16 @@ class CustomFolderShortcutsWidget(QFrame):
             f"""
             QPushButton {{
                 background-color: {BG_PANEL};
-                color: {TEXT_PRIMARY};
                 border: 1px solid {BORDER_SUBTLE};
                 border-radius: 12px;
-                padding: 6px;
-                font-size: 11px;
-                font-weight: 600;
+                padding: 0px;
             }}
-            QPushButton:hover {{ border-color: {ACCENT_ORANGE}; }}
+            QPushButton:hover {{ border: 2px solid {ACCENT_ORANGE}; }}
             """
         )
 
         lay = QVBoxLayout(tile)
-        lay.setContentsMargins(4, 6, 4, 4)
-        lay.setSpacing(4)
+        lay.setContentsMargins(0, 0, 0, 0)
         lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         icon_lbl = QLabel(tile)
@@ -268,24 +306,24 @@ class CustomFolderShortcutsWidget(QFrame):
 
         pm = QPixmap(icon_path) if icon_path and Path(icon_path).exists() else QPixmap()
         if not pm.isNull():
-            icon_lbl.setPixmap(
-                pm.scaled(QSize(38, 38), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-            )
+            icon_lbl.setFixedSize(_TILE_SIZE - 2, _TILE_SIZE - 2)
+            icon_lbl.setPixmap(self._rounded_square_pixmap(pm, _TILE_SIZE - 2, radius=11))
         else:
             icon_lbl.setText("[DIR]")
             icon_lbl.setStyleSheet(
-                f"color: {ACCENT_ORANGE}; background: transparent; border: none; font-size: 13px; font-weight: 700;"
+                f"color: {ACCENT_ORANGE}; background: transparent; border: none; font-size: 14px; font-weight: 700;"
             )
 
-        short_name = name if len(name) <= 10 else f"{name[:9]}."
-        text_lbl = QLabel(short_name, tile)
-        text_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        text_lbl.setStyleSheet(f"color: {TEXT_PRIMARY}; background: transparent; border: none; font-size: 11px;")
-        text_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-
         lay.addWidget(icon_lbl)
-        lay.addWidget(text_lbl)
-        return tile
+
+        short_name = name if len(name) <= 12 else f"{name[:11]}."
+        text_lbl = QLabel(short_name, wrap)
+        text_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        text_lbl.setStyleSheet(f"color: {TEXT_PRIMARY}; background: transparent; border: none; font-size: 11px; font-weight: 600;")
+
+        wlay.addWidget(tile)
+        wlay.addWidget(text_lbl)
+        return wrap
 
     def _on_add_clicked(self) -> None:
         self.add_requested.emit()

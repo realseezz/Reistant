@@ -1,12 +1,13 @@
 """Registers all Phase 1 assistant actions onto ActionDispatcher."""
 
+import os
 from typing import Any
 
 from core.dispatcher import ActionDispatcher
 from core.identity import format_rei_response
 from core.logger import ActivityLogger
 from core.models import ActionResponse, ActionSpec, Emotion
-from core.tools import NotesStore, ShortcutsStore
+from core.tools import NotesStore, ProfilesStore, ShortcutsStore
 from platform_layer.base import CommandResult, SystemBackend
 
 
@@ -57,11 +58,13 @@ def register_all_actions(
     *,
     notes: NotesStore | None = None,
     shortcuts: ShortcutsStore | None = None,
+    profiles: ProfilesStore | None = None,
     logger: ActivityLogger | None = None,
 ) -> tuple[NotesStore, ShortcutsStore]:
     """Register easy tools and deep OS actions onto the dispatcher."""
     notes_store = notes or NotesStore()
     shortcuts_store = shortcuts or ShortcutsStore()
+    profiles_store = profiles or ProfilesStore()
     activity_logger = logger or ActivityLogger()
 
     def handle_system_pulse(_payload: dict[str, Any] | None) -> ActionResponse:
@@ -279,27 +282,62 @@ def register_all_actions(
         detail = "\n".join(f"- {name}: {mb:.1f} MB" for name, mb in top) if top else "No process data."
         return format_rei_response("ram_consumers", Emotion.HAPPY, "Top RAM Consumers", detail, success=True)
 
-    def handle_driver_check(_payload: dict[str, Any] | None) -> ActionResponse:
-        res = backend.check_drivers()
-        lines: list[str] = []
-        if res.problem_devices:
-            lines.append("Device Errors:")
-            lines.extend(f"- {d}" for d in res.problem_devices)
-        if res.pending_updates:
-            lines.append(f"Windows Update Drivers Available ({len(res.pending_updates)}):")
-            lines.extend(f"- {u}" for u in res.pending_updates[:5])
-        elif res.online_checked:
-            lines.append("Windows Update: No pending driver updates found.")
-        elif res.online_error:
-            lines.append(f"Online Update Check: Unavailable ({res.online_error})")
-        if res.key_drivers:
-            lines.append("Installed Key Drivers:")
-            lines.extend(f"- {d}" for d in res.key_drivers[:6])
+    def handle_process_kill(payload: dict[str, Any] | None) -> ActionResponse:
+        raw_pid = (payload or {}).get("pid", 0)
+        name = str((payload or {}).get("name", "process")).strip() or "process"
+        try:
+            pid = int(raw_pid)
+        except (TypeError, ValueError):
+            pid = 0
+        if pid <= 0:
+            return format_rei_response(
+                "process_kill", Emotion.WARNING, "End Process", "Invalid process PID.", success=False
+            )
+        res = backend.kill_process(pid)
+        return _map_command_result(
+            "process_kill",
+            "End Process",
+            res,
+            f"Terminated '{name}' (PID {pid}).",
+        )
 
-        has_issue = bool(res.problem_devices or res.pending_updates)
-        emotion = Emotion.WARNING if has_issue else Emotion.HAPPY
-        detail = "\n".join(lines) if lines else "No driver telemetry returned."
-        return format_rei_response("driver_check", emotion, "Component Driver Check", detail, success=True)
+    def confirm_process_kill(payload: dict[str, Any] | None) -> str:
+        pid = (payload or {}).get("pid", "?")
+        name = (payload or {}).get("name", "unknown")
+        return f"Process '{name}' (PID {pid}) will be terminated immediately. Unsaved work in it may be lost."
+
+    def handle_disk_scan(payload: dict[str, Any] | None) -> ActionResponse:
+        roots = list((payload or {}).get("roots", []))
+        if not roots:
+            return format_rei_response(
+                "disk_scan", Emotion.IDLE, "Large File Finder", "No scan path specified.", success=False
+            )
+        items = backend.find_largest_files(roots, limit=12)
+        if not items:
+            return format_rei_response(
+                "disk_scan", Emotion.IDLE, "Large File Finder", "No files found in the selected scope."
+            )
+        label = ", ".join(roots) if len(roots) <= 2 else f"{len(roots)} drives"
+        return format_rei_response(
+            "disk_scan",
+            Emotion.HAPPY,
+            "Large File Finder",
+            f"Scanned {label}. Found top {len(items)} largest file(s) below (Open or Del):",
+        )
+
+    def handle_file_delete(payload: dict[str, Any] | None) -> ActionResponse:
+        path = str((payload or {}).get("path", "")).strip()
+        if not path:
+            return format_rei_response(
+                "file_delete", Emotion.WARNING, "Delete File", "No file path provided.", success=False
+            )
+        res = backend.delete_file(path)
+        return _map_command_result("file_delete", "Delete File", res, f"Permanently deleted: {path}")
+
+    def confirm_file_delete(payload: dict[str, Any] | None) -> str:
+        path = str((payload or {}).get("path", ""))
+        size_txt = str((payload or {}).get("size_txt", ""))
+        return f"Permanently delete this file ({size_txt})?\n{path}"
 
     def handle_full_shutdown(_payload: dict[str, Any] | None) -> ActionResponse:
         res = backend.full_shutdown()
@@ -357,6 +395,59 @@ def register_all_actions(
             res,
             "System sleep command executed.",
         )
+
+    def handle_profile_run(payload: dict[str, Any] | None) -> ActionResponse:
+        name = str((payload or {}).get("name", "")).strip()
+        profile = profiles_store.get_profile(name)
+        if profile is None:
+            return format_rei_response(
+                "profile_run", Emotion.WARNING, "Quick Mode", f"Profile '{name}' was not found.", success=False
+            )
+        steps: list[str] = []
+        errors: list[str] = []
+
+        plan_kw = str(profile.get("power_plan", "")).strip().lower()
+        if plan_kw:
+            res_list, plans = backend.list_power_plans()
+            matched = next(
+                (p for p in plans if p.guid.lower() == plan_kw or plan_kw in p.name.lower()),
+                None,
+            )
+            if matched is not None:
+                res_set = backend.set_power_plan(matched.guid)
+                if res_set.ok:
+                    steps.append(f"Power: {matched.name}")
+                else:
+                    errors.append(res_set.stderr or f"Power plan failed ({res_set.returncode})")
+            elif not res_list.ok:
+                errors.append(res_list.stderr or "Could not list power plans.")
+
+        prevent = bool(profile.get("prevent_sleep", False))
+        backend.set_sleep_prevention(prevent)
+        steps.append("Sleep lock: ON" if prevent else "Sleep lock: OFF")
+
+        launched_names: list[str] = []
+        for target in profile.get("launch_targets", []):
+            try:
+                os.startfile(target)  # type: ignore[attr-defined]
+                launched_names.append(os.path.basename(target.rstrip("\\/")) or target)
+            except OSError as exc:
+                errors.append(f"{target}: {exc}")
+        if launched_names:
+            steps.append(f"Launched: {', '.join(launched_names)}")
+        elif not profile.get("launch_targets"):
+            steps.append("Apps/Folders: None (right-click mode -> Edit to add)")
+
+        summary = " | ".join(steps)
+        if errors:
+            return format_rei_response(
+                "profile_run",
+                Emotion.WARNING,
+                f"Mode: {profile['name']}",
+                f"{summary}\nErrors: {'; '.join(errors)}",
+                success=False,
+            )
+        return format_rei_response("profile_run", Emotion.HAPPY, f"Mode: {profile['name']}", summary)
 
     def handle_toggle_fast_startup(_payload: dict[str, Any] | None) -> ActionResponse:
         current = backend.get_fast_startup_enabled()
@@ -506,7 +597,6 @@ def register_all_actions(
             handle_empty_recycle_bin,
         ),
         (ActionSpec("ram_consumers", "Top RAM Consumers", "health"), handle_ram_consumers),
-        (ActionSpec("driver_check", "Check Component Drivers", "health"), handle_driver_check),
         (
             ActionSpec(
                 "full_shutdown",
@@ -535,6 +625,30 @@ def register_all_actions(
             handle_power_timer_cancel_shutdown,
         ),
         (ActionSpec("power_timer_sleep", "Sleep Timer Trigger", "tools"), handle_power_timer_sleep),
+        (ActionSpec("profile_run", "Activate Quick Mode", "tools"), handle_profile_run),
+        (
+            ActionSpec(
+                "process_kill",
+                "End Process",
+                "health",
+                requires_confirm=True,
+                confirm_title="End Process",
+                confirm_body_fn=confirm_process_kill,
+            ),
+            handle_process_kill,
+        ),
+        (ActionSpec("disk_scan", "Scan Largest Files", "health"), handle_disk_scan),
+        (
+            ActionSpec(
+                "file_delete",
+                "Delete Large File",
+                "health",
+                requires_confirm=True,
+                confirm_title="Delete File",
+                confirm_body_fn=confirm_file_delete,
+            ),
+            handle_file_delete,
+        ),
     ]
 
     for spec, handler in registrations:

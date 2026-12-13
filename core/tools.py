@@ -32,6 +32,7 @@ DEFAULT_NOTES_PATH = Path(__file__).resolve().parent.parent / "storage" / "notes
 DEFAULT_SHORTCUTS_PATH = Path(__file__).resolve().parent.parent / "storage" / "shortcuts.json"
 DEFAULT_SETTINGS_PATH = Path(__file__).resolve().parent.parent / "storage" / "settings.json"
 DEFAULT_SNIPPETS_PATH = Path(__file__).resolve().parent.parent / "storage" / "snippets.json"
+DEFAULT_PROFILES_PATH = Path(__file__).resolve().parent.parent / "storage" / "profiles.json"
 
 
 class _JsonListStore:
@@ -394,14 +395,6 @@ class AppSettingsStore:
         data["overlay_enabled"] = bool(enabled)
         return self.save(data)
 
-    def get_overlay_topmost(self) -> bool:
-        return bool(self.load().get("overlay_topmost", True))
-
-    def set_overlay_topmost(self, topmost: bool) -> bool:
-        data = self.load()
-        data["overlay_topmost"] = bool(topmost)
-        return self.save(data)
-
     def get_overlay_pos(self) -> tuple[int, int] | None:
         raw = self.load().get("overlay_pos")
         if isinstance(raw, list) and len(raw) == 2:
@@ -459,3 +452,69 @@ class AppSettingsStore:
         data = self.load()
         data["perf_interval_sec"] = val
         return self.save(data)
+
+
+class ProfilesStore:
+    """Manages one-click workflow profiles (power plan, sleep lock, app/folder launches)."""
+
+    def __init__(self, path: Path = DEFAULT_PROFILES_PATH) -> None:
+        self._store = _JsonListStore(path)
+        self._path = path
+
+    def list_profiles(self) -> list[dict[str, Any]]:
+        items = []
+        for raw in self._store.load():
+            name = str(raw.get("name", "")).strip()
+            if not name:
+                continue
+            targets = raw.get("launch_targets", [])
+            clean_targets = [str(t).strip() for t in targets if str(t).strip()] if isinstance(targets, list) else []
+            items.append(
+                {
+                    "name": name,
+                    "power_plan": str(raw.get("power_plan", "")).strip(),
+                    "prevent_sleep": bool(raw.get("prevent_sleep", False)),
+                    "launch_targets": clean_targets,
+                }
+            )
+        return items
+
+    def get_profile(self, name: str) -> dict[str, Any] | None:
+        key = name.strip().lower()
+        return next((p for p in self.list_profiles() if p["name"].lower() == key), None)
+
+    def save_profile(
+        self,
+        name: str,
+        *,
+        power_plan: str = "",
+        prevent_sleep: bool = False,
+        launch_targets: list[str] | None = None,
+        old_name: str = "",
+    ) -> dict[str, Any]:
+        clean = name.strip()
+        if not clean:
+            raise ValueError("Profile name cannot be empty.")
+        entry = {
+            "name": clean,
+            "power_plan": power_plan.strip(),
+            "prevent_sleep": bool(prevent_sleep),
+            "launch_targets": [t.strip() for t in (launch_targets or []) if t.strip()],
+        }
+        items = self.list_profiles()
+        drop_keys = {clean.lower()}
+        if old_name.strip():
+            drop_keys.add(old_name.strip().lower())
+        kept = [p for p in items if p["name"].lower() not in drop_keys]
+        kept.append(entry)
+        self._store.save(kept)
+        return entry
+
+    def delete_profile(self, name: str) -> bool:
+        key = name.strip().lower()
+        items = self.list_profiles()
+        filtered = [p for p in items if p["name"].lower() != key]
+        if len(filtered) == len(items):
+            return False
+        self._store.save(filtered)
+        return True
