@@ -1,0 +1,145 @@
+"""Application entrypoint for Adachi Rei Desktop Assistant (Windowed Mode)."""
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
+from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
+
+from core.actions import register_all_actions
+from core.dispatcher import ActionDispatcher
+from core.identity import APP_NAME, format_rei_response
+from core.logger import ActivityLogger
+from core.models import Emotion
+from core.tools import AppSettingsStore
+from platform_layer import get_backend
+from ui.main_panel import MainControlPanel
+from ui.overlay_widget import DesktopOverlayWidget
+from ui.positioning import configure_high_dpi
+from ui.theme import ACCENT_ORANGE, BG_DARK
+
+
+def _build_tray_icon() -> QIcon:
+    pm = QPixmap(32, 32)
+    pm.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pm)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setBrush(QColor(BG_DARK))
+    painter.setPen(QColor(ACCENT_ORANGE))
+    painter.drawRoundedRect(2, 2, 28, 28, 8, 8)
+    painter.drawText(pm.rect(), Qt.AlignmentFlag.AlignCenter, "R0")
+    painter.end()
+    return QIcon(pm)
+
+
+def main() -> int:
+    settings = AppSettingsStore()
+    scale = settings.get_gui_scale()
+    if abs(scale - 1.0) > 1e-3:
+        os.environ["QT_SCALE_FACTOR"] = str(scale)
+
+    configure_high_dpi()
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+    app.setQuitOnLastWindowClosed(False)
+
+    backend = get_backend()
+    logger = ActivityLogger()
+    dispatcher = ActionDispatcher(logger=logger)
+    notes, shortcuts = register_all_actions(dispatcher, backend, logger=logger)
+
+    window = MainControlPanel(
+        backend,
+        shortcuts,
+        logger=logger,
+        notes=notes,
+        settings=settings,
+        local_runner=dispatcher.run_local,
+    )
+
+    dispatcher.working_started.connect(window.set_working)
+    dispatcher.confirm_requested.connect(window.show_confirm)
+    dispatcher.response_ready.connect(window.show_response)
+    dispatcher.busy_rejected.connect(window.show_busy_warning)
+
+    window.action_requested.connect(lambda aid, payload: dispatcher.trigger(aid, payload=payload))
+    window.confirm_accepted.connect(lambda aid: dispatcher.trigger(aid, confirmed=True))
+    window.confirm_rejected.connect(
+        lambda aid: window.show_response(
+            format_rei_response(aid, Emotion.IDLE, "Operation Cancelled", "User confirmation was not granted.")
+        )
+    )
+    window.local_feedback.connect(window.show_response)
+
+    def restart_app() -> None:
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve())])
+        app.quit()
+
+    window.restart_requested.connect(restart_app)
+
+    tray = QSystemTrayIcon(_build_tray_icon(), app)
+    tray.setToolTip(APP_NAME)
+    tray_menu = QMenu()
+    act_show = QAction("Show Window", tray_menu)
+    act_show.triggered.connect(lambda: (window.show(), window.raise_(), window.activateWindow()))
+    act_overlay = QAction("Desktop Overlay", tray_menu)
+    act_overlay.setCheckable(True)
+    act_quit = QAction("Quit", tray_menu)
+    act_quit.triggered.connect(app.quit)
+    tray_menu.addAction(act_show)
+    tray_menu.addAction(act_overlay)
+    tray_menu.addSeparator()
+    tray_menu.addAction(act_quit)
+    tray.setContextMenu(tray_menu)
+    tray.activated.connect(
+        lambda reason: (window.show(), window.raise_(), window.activateWindow())
+        if reason == QSystemTrayIcon.ActivationReason.DoubleClick
+        else None
+    )
+    tray.show()
+
+    overlay = DesktopOverlayWidget(notes=notes, settings=settings)
+
+    def set_overlay_visible(enabled: bool) -> None:
+        if enabled and not notes.list_overlay():
+            enabled = False
+        settings.set_overlay_enabled(enabled)
+        window.set_overlay_toggle_state(enabled)
+        act_overlay.blockSignals(True)
+        act_overlay.setChecked(enabled)
+        act_overlay.blockSignals(False)
+        if enabled:
+            overlay.set_timer_text(window.get_timer_overlay_text())
+            overlay.refresh_content()
+            overlay.show()
+        else:
+            overlay.hide()
+
+    def sync_overlay() -> None:
+        if settings.get_overlay_enabled() and not notes.list_overlay():
+            set_overlay_visible(False)
+            return
+        overlay.set_timer_text(window.get_timer_overlay_text())
+        overlay.refresh_content()
+
+    act_overlay.toggled.connect(set_overlay_visible)
+    window.overlay_toggled.connect(set_overlay_visible)
+    window.overlay_sync_needed.connect(sync_overlay)
+    window.overlay_pos_saved.connect(overlay.apply_saved_layout)
+    window.overlay_topmost_changed.connect(overlay.set_topmost)
+    window.alarm_triggered.connect(
+        lambda msg: tray.showMessage(APP_NAME, msg, QSystemTrayIcon.MessageIcon.Information, 5000)
+    )
+    set_overlay_visible(settings.get_overlay_enabled())
+
+    app.aboutToQuit.connect(lambda: (overlay.close(), backend.set_sleep_prevention(False)))
+
+    window.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
