@@ -47,6 +47,8 @@ from ui.folder_shortcuts import CustomFolderShortcutsWidget
 from ui.notes_widget import QuickNotesWidget
 from ui.overlay_widget import OverlayPositionEditorDialog
 from ui.perf_page import PerformanceMonitorPage
+from ui.rei_widgets import ClickableImageLabel, ImagePreviewDialog, SquareCropWidget
+from ui.title_bar import NAV_ITEMS, TitleBar
 from ui.theme import (
     ACCENT_ORANGE,
     BG_DARK,
@@ -63,360 +65,6 @@ from ui.theme import (
     format_feedback_html,
     make_button,
 )
-
-
-_NAV_ICONS_DIR = Path(__file__).resolve().parent.parent / "assets" / "icons"
-_NAV_ITEMS: tuple[tuple[str, str, str], ...] = (
-    ("Quick Tools", "nav_tools", "QT"),
-    ("Performance", "nav_perf", "PF"),
-    ("System Settings", "nav_system", "SY"),
-    ("App Settings", "nav_settings", "AS"),
-    ("Activity Log", "nav_logs", "LG"),
-    ("About", "nav_about", "AB"),
-)
-
-
-def _load_nav_icon(stem: str, code: str, color: str = TEXT_MUTED) -> QIcon:
-    svg_path = _NAV_ICONS_DIR / f"{stem}.svg"
-    for ext in (".png", ".webp"):
-        candidate = _NAV_ICONS_DIR / f"{stem}{ext}"
-        if candidate.exists():
-            icon = QIcon(str(candidate))
-            if not icon.isNull():
-                return icon
-    if svg_path.exists():
-        ic = _load_themed_svg_icon(f"{stem}.svg", color)
-        if not ic.isNull():
-            return ic
-    pm = QPixmap(24, 24)
-    pm.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(pm)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    painter.setBrush(QColor(BG_PANEL))
-    painter.setPen(QPen(QColor(BORDER_SUBTLE), 1))
-    painter.drawRoundedRect(1, 1, 22, 22, 6, 6)
-    painter.setPen(QColor(color))
-    painter.drawText(pm.rect(), Qt.AlignmentFlag.AlignCenter, code)
-    painter.end()
-    return QIcon(pm)
-
-
-class _ClickableImageLabel(QLabel):
-    """Frameless image label emitting clicked() on left-click and right_clicked() on right-click."""
-
-    clicked = Signal()
-    right_clicked = Signal()
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setStyleSheet("background: transparent; border: none; padding: 0px;")
-
-    def mousePressEvent(self, event) -> None:  # type: ignore[override]
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.clicked.emit()
-            event.accept()
-            return
-        if event.button() == Qt.MouseButton.RightButton:
-            self.right_clicked.emit()
-            event.accept()
-            return
-        super().mousePressEvent(event)
-
-
-class _ImagePreviewDialog(QDialog):
-    """Centered proportional image preview; closes on click or Esc."""
-
-    def __init__(self, img, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setModal(True)
-
-        screen = QGuiApplication.primaryScreen()
-        geo = screen.availableGeometry() if screen is not None else self.geometry()
-        max_w = max(320, int(geo.width() * 0.80))
-        max_h = max(240, int(geo.height() * 0.80))
-
-        pm = QPixmap.fromImage(img)
-        if pm.width() > max_w or pm.height() > max_h:
-            pm = pm.scaled(max_w, max_h, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lbl = QLabel(self)
-        lbl.setPixmap(pm)
-        lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lbl.setStyleSheet(
-            f"background-color: {BG_PANEL}; border: 1px solid {BORDER_SUBTLE}; border-radius: 8px; padding: 6px;"
-        )
-        lay.addWidget(lbl)
-        self.adjustSize()
-        self.move(
-            geo.x() + (geo.width() - self.width()) // 2,
-            geo.y() + (geo.height() - self.height()) // 2,
-        )
-
-    def mousePressEvent(self, _event) -> None:  # type: ignore[override]
-        self.accept()
-
-
-class _SquareCropWidget(QWidget):
-    """Interactive 1:1 square cropper inside Rei's right panel."""
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._orig = QImage()
-        self._pm = QPixmap()
-        self._sel = QRect(0, 0, 64, 64)
-        self._mode = ""  # "" | "move" | "resize"
-        self._press_pos = QPoint()
-        self._start_sel = QRect()
-        self.setMouseTracking(True)
-        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-
-    def set_image(self, img: QImage) -> None:
-        self._orig = img
-        self._pm = QPixmap.fromImage(img).scaled(
-            280, 155, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
-        )
-        w, h = max(24, self._pm.width()), max(24, self._pm.height())
-        self.setFixedSize(w, h)
-        side = max(24, int(min(w, h) * 0.8))
-        self._sel = QRect((w - side) // 2, (h - side) // 2, side, side)
-        self.update()
-
-    def cropped_image(self) -> QImage:
-        if self._orig.isNull() or self._pm.isNull():
-            return self._orig
-        sx = self._orig.width() / max(1, self._pm.width())
-        sy = self._orig.height() / max(1, self._pm.height())
-        ox = max(0, int(round(self._sel.x() * sx)))
-        oy = max(0, int(round(self._sel.y() * sy)))
-        oside = max(1, int(round(self._sel.width() * min(sx, sy))))
-        oside = min(oside, self._orig.width() - ox, self._orig.height() - oy)
-        return self._orig.copy(ox, oy, oside, oside)
-
-    def _br_handle(self) -> QRect:
-        return QRect(self._sel.right() - 9, self._sel.bottom() - 9, 12, 12)
-
-    def paintEvent(self, _event) -> None:
-        if self._pm.isNull():
-            return
-        p = QPainter(self)
-        p.drawPixmap(0, 0, self._pm)
-        dim = QColor(0, 0, 0, 135)
-        w, h = self.width(), self.height()
-        r = self._sel
-        p.fillRect(0, 0, w, r.top(), dim)
-        p.fillRect(0, r.bottom() + 1, w, h - r.bottom() - 1, dim)
-        p.fillRect(0, r.top(), r.left(), r.height(), dim)
-        p.fillRect(r.right() + 1, r.top(), w - r.right() - 1, r.height(), dim)
-        p.setPen(QPen(QColor(ACCENT_ORANGE), 2))
-        p.drawRect(r)
-        p.fillRect(QRect(r.right() - 7, r.bottom() - 7, 8, 8), QColor(ACCENT_ORANGE))
-
-    def mousePressEvent(self, event) -> None:  # type: ignore[override]
-        if event.button() == Qt.MouseButton.LeftButton:
-            pos = event.pos()
-            if self._br_handle().contains(pos):
-                self._mode = "resize"
-            elif self._sel.contains(pos):
-                self._mode = "move"
-            else:
-                self._mode = ""
-            self._press_pos = pos
-            self._start_sel = QRect(self._sel)
-            event.accept()
-            return
-        super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event) -> None:  # type: ignore[override]
-        pos = event.pos()
-        if not self._mode:
-            if self._br_handle().contains(pos):
-                self.setCursor(Qt.CursorShape.SizeFDiagCursor)
-            elif self._sel.contains(pos):
-                self.setCursor(Qt.CursorShape.OpenHandCursor)
-            else:
-                self.setCursor(Qt.CursorShape.ArrowCursor)
-            return
-        dx = pos.x() - self._press_pos.x()
-        dy = pos.y() - self._press_pos.y()
-        if self._mode == "move":
-            nx = max(0, min(self._start_sel.x() + dx, self.width() - self._start_sel.width()))
-            ny = max(0, min(self._start_sel.y() + dy, self.height() - self._start_sel.height()))
-            self._sel.moveTo(nx, ny)
-        elif self._mode == "resize":
-            delta = dx if abs(dx) >= abs(dy) else dy
-            max_side = min(self.width() - self._start_sel.x(), self.height() - self._start_sel.y())
-            side = max(24, min(max_side, self._start_sel.width() + delta))
-            self._sel.setSize(QSize(side, side))
-        self.update()
-        event.accept()
-
-    def mouseReleaseEvent(self, event) -> None:  # type: ignore[override]
-        if event.button() == Qt.MouseButton.LeftButton:
-            self._mode = ""
-            event.accept()
-            return
-        super().mouseReleaseEvent(event)
-
-
-def _load_themed_svg_icon(filename: str, color: str) -> QIcon:
-    path = _NAV_ICONS_DIR / filename
-    if not path.exists():
-        return QIcon()
-    svg_data = path.read_text(encoding="utf-8").replace("currentColor", color).encode("utf-8")
-    pm = QPixmap()
-    pm.loadFromData(svg_data, "SVG")
-    return QIcon(pm)
-
-
-class _TitleBar(QFrame):
-    """Frameless custom title bar with icon navigation tabs and window controls."""
-
-    tab_clicked = Signal(int)
-    minimize_clicked = Signal()
-    maximize_clicked = Signal()
-    close_clicked = Signal()
-
-    def __init__(
-        self,
-        title: str,
-        nav_items: tuple[tuple[str, str, str], ...],
-        parent: QWidget | None = None,
-    ) -> None:
-        super().__init__(parent)
-        self.setObjectName("TitleBar")
-        self.setFixedHeight(36)
-
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(12, 0, 0, 0)
-        lay.setSpacing(6)
-
-        badge = QLabel("R0", self)
-        badge.setFixedSize(20, 20)
-        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        badge.setStyleSheet(
-            f"background-color: {BG_PANEL}; color: {ACCENT_ORANGE}; "
-            f"border: 1px solid {ACCENT_ORANGE}; border-radius: 5px; font-size: 10px; font-weight: 700;"
-        )
-
-        title_lbl = QLabel(title, self)
-        title_lbl.setStyleSheet(
-            f"color: {TEXT_PRIMARY}; background: transparent; border: none; font-size: 12px; font-weight: 700;"
-        )
-
-        lay.addWidget(badge)
-        lay.addWidget(title_lbl)
-        lay.addStretch(1)
-
-        self._nav_items = nav_items
-        self._tab_btns: list[QPushButton] = []
-        for idx, (label, stem, code) in enumerate(nav_items):
-            tbtn = QPushButton(self)
-            tbtn.setFixedSize(32, 28)
-            tbtn.setIconSize(QSize(16, 16))
-            tbtn.setToolTip(label)
-            tbtn.setCursor(Qt.CursorShape.PointingHandCursor)
-            tbtn.clicked.connect(lambda _c=False, i=idx: self.tab_clicked.emit(i))
-            self._tab_btns.append(tbtn)
-            lay.addWidget(tbtn)
-
-        self.set_active_tab(0)
-        lay.addStretch(1)
-
-        btn_base = (
-            f"QPushButton {{ background: transparent; border: none; }}"
-            f"QPushButton:hover {{ background-color: {BTN_HOVER}; }}"
-        )
-        close_qss = (
-            f"QPushButton {{ background: transparent; border: none; }}"
-            f"QPushButton:hover {{ background-color: #E81123; }}"
-        )
-
-        self._icon_min = _load_themed_svg_icon("win_min.svg", TEXT_PRIMARY)
-        self._icon_max = _load_themed_svg_icon("win_max.svg", TEXT_PRIMARY)
-        self._icon_restore = _load_themed_svg_icon("win_restore.svg", TEXT_PRIMARY)
-        self._icon_close = _load_themed_svg_icon("win_close.svg", TEXT_PRIMARY)
-
-        min_btn = QPushButton(self)
-        min_btn.setFixedSize(38, 36)
-        min_btn.setIcon(self._icon_min)
-        min_btn.setIconSize(QSize(13, 13))
-        min_btn.setToolTip("Minimize")
-        min_btn.setStyleSheet(btn_base)
-        min_btn.clicked.connect(self.minimize_clicked.emit)
-
-        self._max_btn = QPushButton(self)
-        self._max_btn.setFixedSize(38, 36)
-        self._max_btn.setIcon(self._icon_max)
-        self._max_btn.setIconSize(QSize(13, 13))
-        self._max_btn.setToolTip("Maximize / Restore")
-        self._max_btn.setStyleSheet(btn_base)
-        self._max_btn.clicked.connect(self.maximize_clicked.emit)
-
-        close_btn = QPushButton(self)
-        close_btn.setFixedSize(38, 36)
-        close_btn.setIcon(self._icon_close)
-        close_btn.setIconSize(QSize(13, 13))
-        close_btn.setToolTip("Close")
-        close_btn.setStyleSheet(close_qss)
-        close_btn.clicked.connect(self.close_clicked.emit)
-
-        lay.addWidget(min_btn)
-        lay.addWidget(self._max_btn)
-        lay.addWidget(close_btn)
-
-    def set_active_tab(self, active_idx: int) -> None:
-        for idx, tbtn in enumerate(self._tab_btns):
-            active = idx == active_idx
-            _label, stem, code = self._nav_items[idx]
-            tbtn.setIcon(_load_nav_icon(stem, code, ACCENT_ORANGE if active else TEXT_MUTED))
-            if active:
-                tbtn.setStyleSheet(
-                    f"""
-                    QPushButton {{
-                        background-color: {BG_PANEL};
-                        border: 1px solid {BORDER_SUBTLE};
-                        border-bottom: 2px solid {ACCENT_ORANGE};
-                        border-radius: 6px;
-                    }}
-                    """
-                )
-            else:
-                tbtn.setStyleSheet(
-                    f"""
-                    QPushButton {{
-                        background: transparent;
-                        border: 1px solid transparent;
-                        border-radius: 6px;
-                    }}
-                    QPushButton:hover {{
-                        background-color: {BTN_HOVER};
-                    }}
-                    """
-                )
-
-    def set_maximized_state(self, maximized: bool) -> None:
-        self._max_btn.setIcon(self._icon_restore if maximized else self._icon_max)
-
-    def mousePressEvent(self, event) -> None:  # type: ignore[override]
-        if event.button() == Qt.MouseButton.LeftButton:
-            win = self.window().windowHandle()
-            if win is not None:
-                win.startSystemMove()
-                event.accept()
-                return
-        super().mousePressEvent(event)
-
-    def mouseDoubleClickEvent(self, event) -> None:  # type: ignore[override]
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.maximize_clicked.emit()
-            event.accept()
-            return
-        super().mouseDoubleClickEvent(event)
 
 
 class _AutoHeightStack(QStackedWidget):
@@ -501,7 +149,7 @@ class MainControlPanel(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        self._title_bar = _TitleBar(APP_NAME, _NAV_ITEMS, self)
+        self._title_bar = TitleBar(APP_NAME, NAV_ITEMS, self)
         self._title_bar.tab_clicked.connect(self._on_nav_changed)
         self._title_bar.minimize_clicked.connect(self.showMinimized)
         self._title_bar.maximize_clicked.connect(self._toggle_maximize)
@@ -1551,7 +1199,7 @@ class MainControlPanel(QWidget):
         cr_title.setStyleSheet(f"color: {ACCENT_ORANGE}; font-size: 12px; font-weight: 700;")
         cr_lay.addWidget(cr_title)
 
-        self._crop_widget = _SquareCropWidget(self._crop_box)
+        self._crop_widget = SquareCropWidget(self._crop_box)
         cr_lay.addWidget(self._crop_widget, 0, Qt.AlignmentFlag.AlignCenter)
 
         cr_btns = QHBoxLayout()
@@ -2146,7 +1794,7 @@ class MainControlPanel(QWidget):
             self._clipboard_history = self._clipboard_history[:15]
 
     def _open_image_preview(self, img) -> None:
-        dlg = _ImagePreviewDialog(img, self)
+        dlg = ImagePreviewDialog(img, self)
         dlg.exec()
 
     def _on_list_clipboard(self) -> None:
@@ -2185,7 +1833,7 @@ class MainControlPanel(QWidget):
                     pm = QPixmap.fromImage(entry["image"])
                     if pm.width() > avail_w:
                         pm = pm.scaledToWidth(avail_w, Qt.TransformationMode.SmoothTransformation)
-                    img_lbl = _ClickableImageLabel(self._cb_list_host)
+                    img_lbl = ClickableImageLabel(self._cb_list_host)
                     img_lbl.setPixmap(pm)
                     img_lbl.setToolTip("Left-click: copy | Right-click: preview")
                     img_lbl.clicked.connect(lambda i=idx: self._on_pick_clipboard_item(i))

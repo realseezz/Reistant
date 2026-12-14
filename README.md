@@ -4,12 +4,14 @@ A lightweight, Windows-first desktop utility and productivity assistant built wi
 
 ## Features
 
-- **Notes & Snippets:** Unified quick notes, tasks, and copyable text/commands with optional titles, search, `All / Tasks / Pinned / Overlay` filters, per-note countdown or clock timers (`In X min` / `At HH:mm` via inline Rei panel controls), and clipboard tools (`List Clipboard` with text and image preview, `Clean CB`, `Clear CB`).
-- **Desktop Notes Overlay:** Frameless, box-free, click-through desktop HUD rendering strictly outlined text for notes marked `Overlay` (auto-hides when no notes are marked), with a dimmed full-screen **8-handle Position & Size Editor** (`Save` / `Cancel`).
+- **Frameless Window & Centered SVG Tabs:** Custom themed title bar (`TitleBar`) with centered SVG navigation icons (hover tooltips), Aero Snap dragging, and 8-edge native resizing (`startSystemResize`).
+- **Notes & Snippets:** Unified quick notes, tasks, and copyable text/commands with optional titles, search, `All / Tasks / Pinned / Overlay` filters, per-note countdown or clock timers (`In X min` / `At HH:mm` via inline Rei panel controls), and 15-item **Clipboard History** (bold text items, inline proportional images, left-click to copy, right-click image preview, `Clean CB`, `Clear CB`).
+- **Desktop Notes Overlay:** Frameless, box-free, click-through, always-on-top desktop HUD rendering strictly outlined text for notes marked `Overlay` (auto-hides when none are marked), with a dimmed full-screen **8-handle Position & Size Editor** (`Save` / `Cancel`).
+- **Quick Modes & Custom Shortcuts:** `+ Custom` captures the current active Power Plan and Sleep Lock state into a 1-click mode (right-click to edit/add launch targets or delete). Custom shortcuts support an inline **1:1 Square Icon Cropper** in Rei's panel and render full-square rounded icons with names underneath.
 - **Power Timer:** Schedule Windows `Shutdown` or in-app `Sleep` countdowns with live status and 1-click cancellation.
-- **Performance Monitor:** 8 live 60-second `QPainter` telemetry charts (`CPU`, `RAM`, `GPU Core`, `GPU VRAM`, `Disk I/O`, `Network I/O`, `Swap`, `Kernel Activity`) with selectable refresh intervals (`1s / 2s / 5s`), plus system health scan, driver check, top RAM consumers, Fast Startup toggle, and Full Shutdown.
+- **Performance Monitor:** 8 live 60-second `QPainter` telemetry charts (`CPU`, `RAM`, `GPU Core`, `GPU VRAM`, `Disk I/O`, `Network I/O`, `Swap`, `Kernel Activity`) with selectable refresh intervals (`1s / 2s / 5s`), plus **Large File Finder** (`User Folder`, `Drive`, `All Drives`, `Folder...` with `Open` & confirmed `Del`), interactive **Top RAM Consumers** & **Port Inspector** (with confirmed `End Process`), health scan, Fast Startup toggle, and Full Shutdown.
 - **System Settings:** Live Windows Power Plan switching, screen/sleep timeouts, temporary sleep prevention, DNS flush, Explorer hidden files & extensions toggles, and Windows Admin tool launchers — with automatic per-command **Windows UAC** elevation fallback when needed (no mandatory Admin launch).
-- **App Settings & Themes:** 5 built-in themes (`Rei Dark`, `Rei Light`, `Ocean Blue`, `Emerald Dark`, `Daylight Blue`), GUI scaling (`75%–150%`), Windows startup toggle (`HKCU\...\Run`), close-to-tray behavior, and overlay always-on-top toggle.
+- **App Settings & 10 Character Themes:** Dark & Light themes for **Rei** (`#FF6B2B`), **Miku** (`#4CC9F0`), **Neru** (`#FFD426`), **Teto** (`#F02424`), and **Gumi** (`#84E15A`), GUI scaling (`75%–150%`), Windows startup toggle (`HKCU\...\Run`), and close-to-tray behavior.
 
 ## Requirements & Running
 
@@ -18,8 +20,14 @@ A lightweight, Windows-first desktop utility and productivity assistant built wi
 - **Dependencies:** `PySide6-Essentials`, `psutil`
 
 ```bash
-pip install PySide6-Essentials psutil
+pip install -r requirements.txt
 python main.py
+```
+
+### Running Tests
+
+```bash
+python -m unittest discover -s tests -v
 ```
 
 ## Project Structure
@@ -27,24 +35,29 @@ python main.py
 ```text
 Reistant/
 ├── main.py                  # Application entrypoint, system tray, overlay wiring
+├── requirements.txt         # Python dependencies
 ├── core/
 │   ├── actions.py           # Action registrations and OS-to-UI response mapping
 │   ├── dispatcher.py        # Single-operation gate and confirmation flow
 │   ├── identity.py          # App identity, persona formatting, legal notices
 │   ├── logger.py            # Thread-safe JSONL activity logger
 │   ├── models.py            # Emotion, ActionSpec, ActionResponse models
-│   ├── tools.py             # Local JSON stores (Notes, Shortcuts, Settings)
+│   ├── tools.py             # Local JSON stores (Notes, Profiles, Shortcuts, Settings)
 │   └── worker.py            # QThreadPool background worker
 ├── platform_layer/
 │   ├── base.py              # Abstract OS backend contract
 │   └── windows.py           # Windows commands, registry, UAC fallback, telemetry
-└── ui/
-    ├── main_panel.py        # 3-column responsive window and Rei feedback panel
-    ├── notes_widget.py      # Notes & Snippets + clipboard footer
-    ├── overlay_widget.py    # Click-through outlined HUD & 8-handle position editor
-    ├── perf_page.py         # 8-chart live monitor & maintenance actions
-    ├── folder_shortcuts.py  # Custom folder/app shortcut grid
-    └── theme.py             # Theme palettes and shared QSS/button helpers
+├── ui/
+│   ├── main_panel.py        # Main window, center workspace, Rei panel & inline forms
+│   ├── title_bar.py         # Custom frameless title bar & SVG tab navigation
+│   ├── rei_widgets.py       # Clickable image label, preview dialog, 1:1 cropper
+│   ├── notes_widget.py      # Notes & Snippets + clipboard footer
+│   ├── overlay_widget.py    # Click-through outlined HUD & 8-handle position editor
+│   ├── perf_page.py         # 8-chart live monitor & maintenance actions
+│   ├── folder_shortcuts.py  # Custom folder/app full-square shortcut grid
+│   └── theme.py             # 10 character theme palettes & shared QSS/button helpers
+└── tests/
+    └── test_reistant.py     # Unit tests for stores, dispatcher, backend & UI widgets
 ```
 
 ## Intellectual Property, Copyright & Disclaimer

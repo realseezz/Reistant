@@ -1,0 +1,182 @@
+"""Lightweight unit tests for Reistant core stores, dispatcher, backend, and UI widgets."""
+
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from PySide6.QtGui import QColor, QImage
+from PySide6.QtWidgets import QApplication
+
+from core.actions import register_all_actions
+from core.dispatcher import ActionDispatcher
+from core.logger import ActivityLogger
+from core.models import ActionResponse, Emotion, make_response
+from core.tools import AppSettingsStore, NotesStore, ProfilesStore, ShortcutsStore
+from platform_layer.base import CommandResult
+import platform_layer.windows as winmod
+from platform_layer.windows import WindowsBackend
+from ui.rei_widgets import SquareCropWidget
+from ui.theme import THEME_NAMES, THEMES
+from ui.title_bar import NAV_ITEMS, TitleBar, load_nav_icon, load_themed_svg_icon
+
+
+class CoreStoresTests(unittest.TestCase):
+    def test_notes_pin_overlay_and_timers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            legacy = t / "snippets.json"
+            legacy.write_text(json.dumps([{"id": "s1", "label": "Run", "text": "python main.py"}]), encoding="utf-8")
+
+            ns = NotesStore(t / "notes.json", migrate_snippets_path=legacy)
+            self.assertFalse(legacy.exists())
+            self.assertEqual(len(ns.list_pinned()), 1)
+            self.assertEqual(len(ns.list_overlay()), 0)
+
+            future_due = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat(timespec="seconds")
+            n = ns.add_note("Check PR", title="Work", pinned=False, overlay=True, due_at=future_due)
+            self.assertEqual(len(ns.list_overlay()), 1)
+            self.assertEqual(ns.check_due_notes(), [])
+
+            past_due = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat(timespec="seconds")
+            ns.update_note(n["id"], due_at=past_due)
+            triggered = ns.check_due_notes()
+            self.assertEqual(len(triggered), 1)
+            self.assertEqual(triggered[0]["id"], n["id"])
+            self.assertEqual(ns.check_due_notes(), [])
+
+    def test_profiles_empty_and_crud(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ps = ProfilesStore(Path(tmp) / "profiles.json")
+            self.assertEqual(ps.list_profiles(), [])
+            ps.save_profile("Dev", power_plan="High performance", prevent_sleep=True, launch_targets=["C:\\Temp"])
+            got = ps.get_profile("dev")
+            self.assertIsNotNone(got)
+            assert got is not None
+            self.assertEqual(got["power_plan"], "High performance")
+            self.assertTrue(got["prevent_sleep"])
+            self.assertTrue(ps.delete_profile("Dev"))
+            self.assertIsNone(ps.get_profile("Dev"))
+
+    def test_settings_persistence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            s = AppSettingsStore(Path(tmp) / "settings.json")
+            s.set_theme("Miku Blue (Dark)")
+            s.set_gui_scale(1.25)
+            s.set_minimize_on_close(False)
+            s.set_perf_interval_sec(5)
+            s.set_overlay_scale(1.6)
+            s.set_overlay_pos(120, 80)
+            self.assertEqual(s.get_theme(), "Miku Blue (Dark)")
+            self.assertAlmostEqual(s.get_gui_scale(), 1.25)
+            self.assertFalse(s.get_minimize_on_close())
+            self.assertEqual(s.get_perf_interval_sec(), 5)
+            self.assertAlmostEqual(s.get_overlay_scale(), 1.6)
+            self.assertEqual(s.get_overlay_pos(), (120, 80))
+
+
+class DispatcherTests(unittest.TestCase):
+    def test_action_registration_and_local_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            logger = ActivityLogger(t / "activity.log")
+            disp = ActionDispatcher(logger=logger)
+            register_all_actions(
+                disp,
+                WindowsBackend(),
+                notes=NotesStore(t / "notes.json", migrate_snippets_path=None),
+                shortcuts=ShortcutsStore(t / "shortcuts.json"),
+                profiles=ProfilesStore(t / "profiles.json"),
+                logger=logger,
+            )
+            results: list[ActionResponse] = []
+            disp.response_ready.connect(results.append)
+            ok = disp.run_local(
+                "unit_local",
+                lambda: make_response("unit_local", Emotion.HAPPY, "OK", "Done", success=True),
+            )
+            self.assertTrue(ok)
+            self.assertEqual(len(results), 1)
+            self.assertTrue(results[0].success)
+
+
+class BackendTests(unittest.TestCase):
+    def test_uac_fallback_mocked(self) -> None:
+        backend = WindowsBackend()
+        captured: list[list[str]] = []
+
+        def fake_elevated(args: list[str], *, timeout: float = 20.0) -> CommandResult:
+            captured.append(args)
+            return CommandResult(returncode=0, stdout="Executed with UAC elevation.", stderr="")
+
+        with patch.object(winmod.winreg, "OpenKey", side_effect=PermissionError("Access is denied")):
+            with patch.object(winmod, "run_elevated_command", side_effect=fake_elevated):
+                res = backend.set_fast_startup_enabled(False)
+                self.assertTrue(res.ok)
+                self.assertEqual(captured[-1][0], "reg.exe")
+
+        class FakeProc:
+            returncode = 5
+            stdout = ""
+            stderr = "Access is denied."
+
+        with patch.object(winmod.subprocess, "run", return_value=FakeProc()):
+            with patch.object(winmod, "run_elevated_command", side_effect=fake_elevated):
+                res = backend.flush_dns()
+                self.assertTrue(res.ok)
+                self.assertEqual(captured[-1], ["ipconfig", "/flushdns"])
+
+    def test_large_file_finder_and_process_list(self) -> None:
+        backend = WindowsBackend()
+        top = backend.list_top_ram_processes(limit=2)
+        self.assertGreaterEqual(len(top), 1)
+        self.assertEqual(len(top[0]), 3)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            (t / "small.bin").write_bytes(b"a" * 50)
+            big = t / "big.bin"
+            big.write_bytes(b"a" * 2048)
+            found = backend.find_largest_files([str(t)], limit=5)
+            self.assertTrue(found[0][0].endswith("big.bin"))
+            self.assertEqual(found[0][1], 2048)
+            dres = backend.delete_file(str(big))
+            self.assertTrue(dres.ok)
+            self.assertFalse(big.exists())
+
+
+class UiComponentsTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._app = QApplication.instance() or QApplication([])
+
+    def test_themes_and_svg_title_bar(self) -> None:
+        self.assertEqual(len(THEME_NAMES), 10)
+        for name, pal in THEMES.items():
+            self.assertEqual(pal["TEXT_PRIMARY"], pal["ACCENT_ORANGE"], name)
+
+        for label, stem, code in NAV_ITEMS:
+            self.assertFalse(load_nav_icon(stem, code, "#FF6B2B").isNull(), label)
+        for fn in ("win_min.svg", "win_max.svg", "win_restore.svg", "win_close.svg"):
+            self.assertFalse(load_themed_svg_icon(fn, "#FF6B2B").isNull(), fn)
+
+        tb = TitleBar("Reistant", NAV_ITEMS)
+        self.assertEqual(len(tb._tab_btns), 6)
+
+    def test_square_crop_widget(self) -> None:
+        img = QImage(600, 300, QImage.Format.Format_RGBA8888)
+        img.fill(QColor("#FF6B2B"))
+        cw = SquareCropWidget()
+        cw.set_image(img)
+        self.assertLessEqual(cw.width(), 280)
+        self.assertLessEqual(cw.height(), 155)
+        cropped = cw.cropped_image()
+        self.assertEqual(cropped.width(), cropped.height())
+        self.assertGreater(cropped.width(), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
