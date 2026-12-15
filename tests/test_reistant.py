@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -19,7 +20,9 @@ from core.tools import AppSettingsStore, NotesStore, ProfilesStore, ShortcutsSto
 from platform_layer.base import CommandResult
 import platform_layer.windows as winmod
 from platform_layer.windows import WindowsBackend
+from ui.hotkeys import parse_hotkey_combo
 from ui.rei_widgets import SquareCropWidget
+from ui.shortcuts_overlay import QuickShortcutsOverlay
 from ui.theme import THEME_NAMES, THEMES
 from ui.title_bar import NAV_ITEMS, TitleBar, load_nav_icon, load_themed_svg_icon
 
@@ -176,6 +179,51 @@ class UiComponentsTests(unittest.TestCase):
         cropped = cw.cropped_image()
         self.assertEqual(cropped.width(), cropped.height())
         self.assertGreater(cropped.width(), 0)
+
+    def test_hotkey_parser_storage_and_shortcuts_overlay(self) -> None:
+        self.assertIsNotNone(parse_hotkey_combo("Ctrl+Alt+S"))
+        self.assertIsNotNone(parse_hotkey_combo("Ctrl+Shift+F5"))
+        self.assertIsNone(parse_hotkey_combo("S"))
+        self.assertIsNone(parse_hotkey_combo("Ctrl+"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            settings = AppSettingsStore(t / "settings.json")
+            self.assertEqual(settings.get_hotkey("shortcuts_overlay"), "")
+            settings.set_hotkey("shortcuts_overlay", "Ctrl+Alt+S")
+            self.assertEqual(settings.get_hotkey("shortcuts_overlay"), "Ctrl+Alt+S")
+            settings.set_hotkey("shortcuts_overlay", "")
+            self.assertEqual(settings.get_hotkey("shortcuts_overlay"), "")
+
+            sc_store = ShortcutsStore(t / "shortcuts.json")
+            sc_store.add_shortcut("Docs", str(t))
+            sc_overlay = QuickShortcutsOverlay(sc_store)
+            sc_overlay.refresh_tiles()
+            self.assertEqual(sc_overlay._grid.count(), 1)
+            launched: list[str] = []
+            sc_overlay.launch_requested.connect(launched.append)
+            sc_overlay._on_tile_clicked("Docs")
+            self.assertEqual(launched, ["Docs"])
+            self.assertFalse(sc_overlay.isVisible())
+
+            file_target = t / "CapCut.lnk"
+            file_target.write_text("dummy", encoding="utf-8")
+            dir_target = t / "capcut"
+            dir_target.mkdir()
+            sc_store.add_shortcut("CapCutDir", str(dir_target))
+            sc_store.add_shortcut("CapCutFile", str(file_target))
+
+            with patch("core.tools.subprocess.Popen") as popen_mock, patch(
+                "core.tools.os.startfile", create=True
+            ) as startfile_mock:
+                sc_store.launch("CapCutDir")
+                popen_mock.assert_called_once_with(["explorer", os.path.normpath(str(dir_target))])
+                startfile_mock.assert_not_called()
+
+                popen_mock.reset_mock()
+                sc_store.launch("CapCutFile")
+                startfile_mock.assert_called_once_with(str(file_target))
+                popen_mock.assert_not_called()
 
 
 if __name__ == "__main__":

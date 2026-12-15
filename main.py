@@ -16,9 +16,11 @@ from core.logger import ActivityLogger
 from core.models import Emotion
 from core.tools import AppSettingsStore
 from platform_layer import get_backend
+from ui.hotkeys import GlobalHotkeyManager
 from ui.main_panel import MainControlPanel
 from ui.overlay_widget import DesktopOverlayWidget
 from ui.positioning import configure_high_dpi
+from ui.shortcuts_overlay import QuickShortcutsOverlay
 from ui.theme import ACCENT_ORANGE, BG_DARK
 
 
@@ -134,7 +136,45 @@ def main() -> int:
     )
     set_overlay_visible(settings.get_overlay_enabled())
 
-    app.aboutToQuit.connect(lambda: (overlay.close(), backend.set_sleep_prevention(False)))
+    shortcuts_overlay = QuickShortcutsOverlay(shortcuts)
+    shortcuts_overlay.launch_requested.connect(
+        lambda name: dispatcher.trigger("shortcut_launch", payload={"name": name})
+    )
+
+    hotkey_mgr = GlobalHotkeyManager(int(window.winId()), app)
+    app.installNativeEventFilter(hotkey_mgr.native_filter())
+
+    def on_hotkey_triggered(action_key: str) -> None:
+        if action_key == "shortcuts_overlay":
+            shortcuts_overlay.toggle_launcher()
+
+    def apply_hotkey(action_key: str, combo: str) -> None:
+        previous = settings.get_hotkey(action_key)
+        ok, err = hotkey_mgr.register(action_key, combo)
+        if not ok:
+            if previous:
+                hotkey_mgr.register(action_key, previous)
+            window.set_hotkey_display(action_key, previous)
+            window.show_response(
+                format_rei_response("hotkey_set", Emotion.IDLE, "Hotkey Unavailable", err)
+            )
+            return
+        settings.set_hotkey(action_key, combo)
+        msg = f"Global hotkey set to '{combo}'." if combo else "Global hotkey cleared."
+        window.show_response(format_rei_response("hotkey_set", Emotion.HAPPY, "Global Hotkey", msg))
+
+    hotkey_mgr.hotkey_triggered.connect(on_hotkey_triggered)
+    window.hotkey_updated.connect(apply_hotkey)
+
+    saved_shortcuts_hk = settings.get_hotkey("shortcuts_overlay")
+    if saved_shortcuts_hk:
+        ok, _ = hotkey_mgr.register("shortcuts_overlay", saved_shortcuts_hk)
+        if not ok:
+            window.set_hotkey_display("shortcuts_overlay", "")
+
+    app.aboutToQuit.connect(
+        lambda: (hotkey_mgr.unregister_all(), shortcuts_overlay.close(), overlay.close(), backend.set_sleep_prevention(False))
+    )
 
     window.show()
     return app.exec()

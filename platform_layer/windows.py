@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import winreg
@@ -833,3 +834,57 @@ class WindowsBackend(SystemBackend):
             return CommandResult(returncode=5, stdout="", stderr=str(exc), permission_denied=True)
         except OSError as exc:
             return CommandResult(returncode=-1, stdout="", stderr=str(exc))
+
+
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+MOD_SHIFT = 0x0004
+MOD_WIN = 0x0008
+MOD_NOREPEAT = 0x4000
+
+
+def register_hotkey(hwnd: int, hotkey_id: int, modifiers: int, vk: int) -> bool:
+    """Register a system-wide Windows hotkey via user32.RegisterHotKey."""
+    if sys.platform != "win32":
+        return False
+    try:
+        return bool(
+            ctypes.windll.user32.RegisterHotKey(
+                wintypes.HWND(hwnd),
+                int(hotkey_id),
+                int(modifiers),
+                int(vk),
+            )
+        )
+    except OSError:
+        return False
+
+
+def unregister_hotkey(hwnd: int, hotkey_id: int) -> bool:
+    """Unregister a system-wide Windows hotkey via user32.UnregisterHotKey."""
+    if sys.platform != "win32":
+        return False
+    try:
+        return bool(ctypes.windll.user32.UnregisterHotKey(wintypes.HWND(hwnd), int(hotkey_id)))
+    except OSError:
+        return False
+
+
+def unlock_cursor() -> bool:
+    """Release any active ClipCursor confinement (e.g. from games)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        return bool(ctypes.windll.user32.ClipCursor(None))
+    except OSError:
+        return False
+
+
+def force_foreground_window(hwnd: int) -> None:
+    """Best-effort bring a window to foreground above other windows."""
+    if sys.platform != "win32" or not hwnd:
+        return
+    try:
+        ctypes.windll.user32.SetForegroundWindow(wintypes.HWND(hwnd))
+    except OSError:
+        pass

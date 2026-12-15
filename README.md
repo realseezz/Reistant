@@ -36,6 +36,10 @@ python -m unittest discover -s tests -v
 Reistant/
 ├── main.py                  # Application entrypoint, system tray, overlay wiring
 ├── requirements.txt         # Python dependencies
+├── LICENSE                  # MIT License
+├── .gitignore               # Excluded local data, caches, and internal notes
+├── assets/
+│   └── icons/               # SVG navigation and window control icons
 ├── core/
 │   ├── actions.py           # Action registrations and OS-to-UI response mapping
 │   ├── dispatcher.py        # Single-operation gate and confirmation flow
@@ -47,15 +51,21 @@ Reistant/
 ├── platform_layer/
 │   ├── base.py              # Abstract OS backend contract
 │   └── windows.py           # Windows commands, registry, UAC fallback, telemetry
+├── storage/                 # Local runtime JSON stores, logs, and shortcut icons (gitignored)
 ├── ui/
+│   ├── anchors.py           # Anchor configuration for figure, bubble, and menus
+│   ├── bubble_widget.py     # Frameless translucent speech bubble widget
+│   ├── confirm_dialog.py    # Confirmation popup for system-impacting actions
+│   ├── figure_window.py     # Desktop corner figure window (optional/deferred)
+│   ├── folder_shortcuts.py  # Custom folder/app full-square shortcut grid
 │   ├── main_panel.py        # Main window, center workspace, Rei panel & inline forms
-│   ├── title_bar.py         # Custom frameless title bar & SVG tab navigation
-│   ├── rei_widgets.py       # Clickable image label, preview dialog, 1:1 cropper
 │   ├── notes_widget.py      # Notes & Snippets + clipboard footer
 │   ├── overlay_widget.py    # Click-through outlined HUD & 8-handle position editor
 │   ├── perf_page.py         # 8-chart live monitor & maintenance actions
-│   ├── folder_shortcuts.py  # Custom folder/app full-square shortcut grid
-│   └── theme.py             # 10 character theme palettes & shared QSS/button helpers
+│   ├── positioning.py       # High-DPI policy, multi-monitor lookup, boundary clamping
+│   ├── rei_widgets.py       # Clickable image label, preview dialog, 1:1 cropper
+│   ├── theme.py             # 10 character theme palettes & shared QSS/button helpers
+│   └── title_bar.py         # Custom frameless title bar & SVG tab navigation
 └── tests/
     └── test_reistant.py     # Unit tests for stores, dispatcher, backend & UI widgets
 ```

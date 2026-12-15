@@ -11,6 +11,10 @@ storage/*.json
 storage/*.log
 storage/shortcut_icons/
 
+# Local agent rules & internal planning notes
+AGENTS.md
+PLAN.md
+
 # IDE / OS
 .vscode/
 .DS_Store

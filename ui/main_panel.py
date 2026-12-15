@@ -44,6 +44,7 @@ from core.models import ActionResponse, Emotion
 from core.tools import AppSettingsStore, NotesStore, ProfilesStore, ShortcutsStore
 from platform_layer.base import SystemBackend
 from ui.folder_shortcuts import CustomFolderShortcutsWidget
+from ui.hotkeys import HotkeyRecorderButton
 from ui.notes_widget import QuickNotesWidget
 from ui.overlay_widget import OverlayPositionEditorDialog
 from ui.perf_page import PerformanceMonitorPage
@@ -91,6 +92,7 @@ class MainControlPanel(QWidget):
     overlay_pos_saved = Signal()
     overlay_sync_needed = Signal()
     alarm_triggered = Signal(str)
+    hotkey_updated = Signal(str, str)
 
     def __init__(
         self,
@@ -727,6 +729,30 @@ class MainControlPanel(QWidget):
         b_lay.addWidget(self._close_to_tray_chk)
         layout.addWidget(behavior_box)
 
+        hotkey_box = QGroupBox("Global Hotkeys", page)
+        hk_lay = QVBoxLayout(hotkey_box)
+        hk_lay.setSpacing(8)
+        hk_row = QHBoxLayout()
+        hk_row.setSpacing(8)
+        hk_row.addWidget(QLabel("Quick Shortcuts Overlay:", hotkey_box))
+        self._shortcuts_hotkey_btn = HotkeyRecorderButton(
+            self._settings.get_hotkey("shortcuts_overlay"),
+            hotkey_box,
+        )
+        self._shortcuts_hotkey_btn.combo_recorded.connect(
+            lambda combo: self.hotkey_updated.emit("shortcuts_overlay", combo)
+        )
+        hk_clear_btn = self._make_btn("Clear", self._clear_shortcuts_hotkey)
+        hk_row.addWidget(self._shortcuts_hotkey_btn)
+        hk_row.addWidget(hk_clear_btn)
+        hk_row.addStretch(1)
+        hk_lay.addLayout(hk_row)
+        hk_hint = QLabel("Works even in tray or games (attempts to unlock cursor). Esc or click outside to close.", hotkey_box)
+        hk_hint.setWordWrap(True)
+        hk_hint.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px;")
+        hk_lay.addWidget(hk_hint)
+        layout.addWidget(hotkey_box)
+
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
         btn_row.addWidget(self._make_btn("Save", lambda: self._save_app_settings(restart=False)))
@@ -740,6 +766,14 @@ class MainControlPanel(QWidget):
         layout.addLayout(btn_row)
         layout.addStretch(1)
         return page
+
+    def _clear_shortcuts_hotkey(self) -> None:
+        self._shortcuts_hotkey_btn.set_combo("")
+        self.hotkey_updated.emit("shortcuts_overlay", "")
+
+    def set_hotkey_display(self, action_key: str, combo: str) -> None:
+        if action_key == "shortcuts_overlay":
+            self._shortcuts_hotkey_btn.set_combo(combo)
 
     def _has_unsaved_app_settings(self) -> bool:
         selected_scale = float(self._scale_combo.currentData() or 1.0)
@@ -1010,9 +1044,10 @@ class MainControlPanel(QWidget):
         sf_path_row = QHBoxLayout()
         sf_path_row.setSpacing(6)
         self._sf_path = QLineEdit(self._shortcut_form_box)
-        self._sf_path.setPlaceholderText("Folder path...")
+        self._sf_path.setPlaceholderText("Folder or file path...")
         sf_path_row.addWidget(self._sf_path, 1)
         sf_path_row.addWidget(self._make_btn("Folder...", self._browse_shortcut_folder))
+        sf_path_row.addWidget(self._make_btn("File...", self._browse_shortcut_file))
         sf_lay.addLayout(sf_path_row)
 
         self._sf_name = QLineEdit(self._shortcut_form_box)
@@ -1272,6 +1307,18 @@ class MainControlPanel(QWidget):
             self._sf_path.setText(folder)
             if not self._sf_name.text().strip():
                 self._sf_name.setText(Path(folder).name or folder)
+
+    def _browse_shortcut_file(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select File or App",
+            "",
+            "All Files (*);;Programs & Shortcuts (*.exe *.lnk *.bat *.cmd)",
+        )
+        if path:
+            self._sf_path.setText(path)
+            if not self._sf_name.text().strip():
+                self._sf_name.setText(Path(path).stem or path)
 
     def _open_crop_for_image(self, img: QImage) -> None:
         self._crop_widget.set_image(img)

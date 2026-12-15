@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import subprocess
 import threading
 from typing import Any
 import uuid
@@ -336,7 +337,10 @@ class ShortcutsStore:
         )
         if not target:
             raise KeyError(f"Shortcut '{name}' was not found.")
-        os.startfile(target)  # type: ignore[attr-defined]
+        if os.path.isdir(target):
+            subprocess.Popen(["explorer", os.path.normpath(target)])
+        else:
+            os.startfile(target)  # type: ignore[attr-defined]
         return target
 
 
@@ -451,6 +455,30 @@ class AppSettingsStore:
         val = int(seconds) if int(seconds) in (1, 2, 5) else 1
         data = self.load()
         data["perf_interval_sec"] = val
+        return self.save(data)
+
+    def get_hotkeys(self) -> dict[str, str]:
+        raw = self.load().get("hotkeys", {})
+        if not isinstance(raw, dict):
+            return {}
+        return {str(k): str(v).strip() for k, v in raw.items() if str(k).strip() and str(v).strip()}
+
+    def get_hotkey(self, action_key: str) -> str:
+        return self.get_hotkeys().get(str(action_key).strip(), "")
+
+    def set_hotkey(self, action_key: str, combo: str) -> bool:
+        key = str(action_key).strip()
+        if not key:
+            return False
+        data = self.load()
+        raw = data.get("hotkeys", {})
+        hotkeys = dict(raw) if isinstance(raw, dict) else {}
+        cleaned = str(combo).strip()
+        if cleaned:
+            hotkeys[key] = cleaned
+        else:
+            hotkeys.pop(key, None)
+        data["hotkeys"] = hotkeys
         return self.save(data)
 
 
