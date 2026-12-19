@@ -7,8 +7,9 @@ import threading
 from typing import Any
 
 from core.models import ActionResponse
+from core.tools import get_storage_dir
 
-DEFAULT_LOG_PATH = Path(__file__).resolve().parent.parent / "storage" / "activity.log"
+DEFAULT_LOG_PATH = get_storage_dir() / "activity.log"
 
 
 class ActivityLogger:

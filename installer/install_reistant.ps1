@@ -60,17 +60,22 @@ try {
     $DownloadUrl = $null
     $VersionLabel = 'main'
     try {
-        $Release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers $Headers -TimeoutSec 15
-        if ($Release.tag_name) { $VersionLabel = $Release.tag_name }
-        if ($Release.assets) {
-            $zipAsset = $Release.assets | Where-Object { $_.name -like '*.zip' } | Select-Object -First 1
-            if ($zipAsset) { $DownloadUrl = $zipAsset.browser_download_url }
-        }
-        if (-not $DownloadUrl -and $Release.zipball_url) {
-            $DownloadUrl = $Release.zipball_url
+        $Releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases?per_page=15" -Headers $Headers -TimeoutSec 15
+        $Release = $Releases | Where-Object {
+            (-not $_.draft) -and ($_.tag_name -and ($_.tag_name -notmatch '^setup'))
+        } | Select-Object -First 1
+        if ($Release) {
+            if ($Release.tag_name) { $VersionLabel = $Release.tag_name }
+            if ($Release.assets) {
+                $zipAsset = $Release.assets | Where-Object { $_.name -like '*.zip' } | Select-Object -First 1
+                if ($zipAsset) { $DownloadUrl = $zipAsset.browser_download_url }
+            }
+            if (-not $DownloadUrl -and $Release.zipball_url) {
+                $DownloadUrl = $Release.zipball_url
+            }
         }
     } catch {
-        Write-Host "No GitHub release found yet; falling back to latest main branch..." -ForegroundColor Yellow
+        Write-Host "Could not query GitHub releases; falling back to latest main branch..." -ForegroundColor Yellow
     }
     if (-not $DownloadUrl) {
         $DownloadUrl = "https://github.com/$Repo/archive/refs/heads/main.zip"

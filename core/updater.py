@@ -19,7 +19,7 @@ from PySide6.QtCore import QObject, Signal
 from core.identity import APP_NAME, APP_VERSION
 
 GITHUB_REPO = "realseezz/Reistant"
-LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=15"
 
 _PRE_RANK = {"alpha": 0, "a": 0, "beta": 1, "b": 1, "rc": 2}
 _VERSION_RE = re.compile(
@@ -64,12 +64,10 @@ def is_newer_version(candidate: str, current: str = APP_VERSION) -> bool:
 
 def parse_release_payload(payload: dict, current_version: str = APP_VERSION) -> UpdateInfo | None:
     """Extract UpdateInfo from a GitHub release JSON dict if newer than current_version."""
-    if not isinstance(payload, dict):
+    if not isinstance(payload, dict) or payload.get("draft"):
         return None
-    if payload.get("draft") or payload.get("prerelease") and "-alpha" not in current_version.lower() and "-beta" not in current_version.lower():
-        pass
     tag = str(payload.get("tag_name", "")).strip()
-    if not tag or not is_newer_version(tag, current_version):
+    if not tag or tag.lower().startswith("setup") or not is_newer_version(tag, current_version):
         return None
 
     download_url = ""
@@ -96,6 +94,21 @@ def parse_release_payload(payload: dict, current_version: str = APP_VERSION) -> 
     )
 
 
+def select_latest_release(payloads: list[dict], current_version: str = APP_VERSION) -> UpdateInfo | None:
+    """Pick the highest semver app release from a list of GitHub release dicts."""
+    best: UpdateInfo | None = None
+    best_ver: tuple[int, int, int, int, int] | None = None
+    for item in payloads:
+        info = parse_release_payload(item, current_version=current_version)
+        if info is None:
+            continue
+        ver_t = parse_version(info.tag_name)
+        if ver_t is not None and (best_ver is None or ver_t > best_ver):
+            best = info
+            best_ver = ver_t
+    return best
+
+
 def check_latest_release(current_version: str = APP_VERSION, timeout: float = 8.0) -> UpdateInfo | None:
     """Query GitHub Releases API; return UpdateInfo if a newer release exists, else None."""
     req = urllib.request.Request(
@@ -112,6 +125,8 @@ def check_latest_release(current_version: str = APP_VERSION, timeout: float = 8.
             data = json.loads(resp.read().decode("utf-8"))
     except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, json.JSONDecodeError, OSError):
         return None
+    if isinstance(data, list):
+        return select_latest_release(data, current_version=current_version)
     return parse_release_payload(data, current_version=current_version)
 
 

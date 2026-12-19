@@ -41,7 +41,7 @@ from PySide6.QtWidgets import (
 from core.identity import APP_NAME, APP_VERSION, LEGAL_NOTICE_FULL, LEGAL_NOTICE_SHORT, format_rei_response
 from core.logger import ActivityLogger
 from core.models import ActionResponse, Emotion
-from core.tools import AppSettingsStore, NotesStore, ProfilesStore, ShortcutsStore
+from core.tools import AppSettingsStore, NotesStore, ProfilesStore, ShortcutsStore, get_storage_dir
 from platform_layer.base import SystemBackend
 from ui.folder_shortcuts import CustomFolderShortcutsWidget
 from ui.hotkeys import HotkeyRecorderButton
@@ -1372,7 +1372,7 @@ class MainControlPanel(QWidget):
 
     def _apply_icon_crop(self) -> None:
         cropped = self._crop_widget.cropped_image()
-        icons_dir = Path(__file__).resolve().parent.parent / "storage" / "shortcut_icons"
+        icons_dir = get_storage_dir() / "shortcut_icons"
         icons_dir.mkdir(parents=True, exist_ok=True)
         out_path = icons_dir / f"{uuid.uuid4().hex[:10]}.png"
         cropped.save(str(out_path), "PNG")

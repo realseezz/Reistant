@@ -17,8 +17,14 @@ from core.actions import register_all_actions
 from core.dispatcher import ActionDispatcher
 from core.logger import ActivityLogger
 from core.models import ActionResponse, Emotion, make_response
-from core.tools import AppSettingsStore, NotesStore, ProfilesStore, ShortcutsStore
-from core.updater import is_newer_version, parse_release_payload, parse_version, stage_update_from_zip
+from core.tools import AppSettingsStore, NotesStore, ProfilesStore, ShortcutsStore, get_storage_dir
+from core.updater import (
+    is_newer_version,
+    parse_release_payload,
+    parse_version,
+    select_latest_release,
+    stage_update_from_zip,
+)
 from platform_layer.base import CommandResult
 import platform_layer.windows as winmod
 from platform_layer.windows import WindowsBackend
@@ -248,6 +254,25 @@ class UiComponentsTests(unittest.TestCase):
         self.assertEqual(info.version, "0.2.0")
         self.assertEqual(info.download_url, "https://example.com/rel.zip")
 
+        self.assertIsNone(
+            parse_release_payload(
+                {"tag_name": "setup", "zipball_url": "https://example.com/s.zip"},
+                current_version="0.1.0-alpha",
+            )
+        )
+        selected = select_latest_release(
+            [
+                {"tag_name": "setup", "zipball_url": "https://example.com/setup.zip"},
+                {"tag_name": "v0.3.0", "draft": True, "zipball_url": "https://example.com/draft.zip"},
+                {"tag_name": "v0.1.0-beta", "zipball_url": "https://example.com/b.zip"},
+                {"tag_name": "v0.2.0", "zipball_url": "https://example.com/v2.zip"},
+            ],
+            current_version="0.1.0-alpha",
+        )
+        self.assertIsNotNone(selected)
+        assert selected is not None
+        self.assertEqual(selected.version, "0.2.0")
+
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
             zip_path = t / "pkg.zip"
@@ -278,6 +303,22 @@ class UiComponentsTests(unittest.TestCase):
         tb.update_clicked.connect(lambda: clicked.append(True))
         tb._update_btn.click()
         self.assertEqual(clicked, [True])
+
+    def test_persistent_storage_dir_for_installed_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            dev_root = t / "dev_repo"
+            (dev_root / ".git").mkdir(parents=True)
+            self.assertEqual(get_storage_dir(dev_root), dev_root / "storage")
+
+            inst_root = t / "installed_app"
+            (inst_root / "storage").mkdir(parents=True)
+            (inst_root / "storage" / "settings.json").write_text('{"theme":"Rei Dark"}', encoding="utf-8")
+            fake_appdata = t / "AppData" / "Roaming"
+            with patch.dict(os.environ, {"APPDATA": str(fake_appdata)}):
+                resolved = get_storage_dir(inst_root)
+                self.assertEqual(resolved, fake_appdata / "Reistant" / "storage")
+                self.assertTrue((resolved / "settings.json").exists())
 
 
 if __name__ == "__main__":

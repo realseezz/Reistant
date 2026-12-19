@@ -4,7 +4,9 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 import threading
 from typing import Any
 import uuid
@@ -29,11 +31,43 @@ def format_note_remaining(due_at: str) -> tuple[str, bool]:
     if hrs > 0:
         return f"{hrs:02d}:{mins:02d}:{s:02d}", False
     return f"{mins:02d}:{s:02d}", False
-DEFAULT_NOTES_PATH = Path(__file__).resolve().parent.parent / "storage" / "notes.json"
-DEFAULT_SHORTCUTS_PATH = Path(__file__).resolve().parent.parent / "storage" / "shortcuts.json"
-DEFAULT_SETTINGS_PATH = Path(__file__).resolve().parent.parent / "storage" / "settings.json"
-DEFAULT_SNIPPETS_PATH = Path(__file__).resolve().parent.parent / "storage" / "snippets.json"
-DEFAULT_PROFILES_PATH = Path(__file__).resolve().parent.parent / "storage" / "profiles.json"
+def get_storage_dir(app_root: Path | None = None) -> Path:
+    """Return persistent storage directory (repo storage/ in dev, %AppData%/Reistant/storage when installed)."""
+    root = app_root or Path(__file__).resolve().parent.parent
+    if (root / ".git").exists():
+        return root / "storage"
+
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA", "").strip()
+        base = Path(appdata) if appdata else (Path.home() / "AppData" / "Roaming")
+        target = base / "Reistant" / "storage"
+    else:
+        target = Path.home() / ".local" / "share" / "Reistant" / "storage"
+
+    legacy = root / "storage"
+    if legacy.is_dir() and legacy.resolve() != target.resolve():
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            for item in legacy.iterdir():
+                if item.name == ".gitkeep":
+                    continue
+                dest = target / item.name
+                if item.is_dir():
+                    if not dest.exists():
+                        shutil.copytree(item, dest)
+                elif not dest.exists():
+                    shutil.copy2(item, dest)
+        except OSError:
+            pass
+    return target
+
+
+_STORAGE_DIR = get_storage_dir()
+DEFAULT_NOTES_PATH = _STORAGE_DIR / "notes.json"
+DEFAULT_SHORTCUTS_PATH = _STORAGE_DIR / "shortcuts.json"
+DEFAULT_SETTINGS_PATH = _STORAGE_DIR / "settings.json"
+DEFAULT_SNIPPETS_PATH = _STORAGE_DIR / "snippets.json"
+DEFAULT_PROFILES_PATH = _STORAGE_DIR / "profiles.json"
 
 
 class _JsonListStore:
