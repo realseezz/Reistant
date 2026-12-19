@@ -59,6 +59,7 @@ class TitleBar(QFrame):
     """Frameless custom title bar with centered icon tabs and window controls."""
 
     tab_clicked = Signal(int)
+    update_clicked = Signal()
     minimize_clicked = Signal()
     maximize_clicked = Signal()
     close_clicked = Signal()
@@ -92,6 +93,30 @@ class TitleBar(QFrame):
 
         lay.addWidget(badge)
         lay.addWidget(title_lbl)
+
+        self._update_btn = QPushButton("", self)
+        self._update_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._update_btn.setStyleSheet(
+            f"""
+            QPushButton {{
+                background-color: {BG_PANEL};
+                color: {ACCENT_ORANGE};
+                border: 1px solid {ACCENT_ORANGE};
+                border-radius: 9px;
+                padding: 1px 8px;
+                font-size: 10px;
+                font-weight: 700;
+            }}
+            QPushButton:hover {{
+                background-color: {ACCENT_ORANGE};
+                color: {BG_PANEL};
+            }}
+            """
+        )
+        self._update_btn.hide()
+        self._update_btn.clicked.connect(self.update_clicked.emit)
+        lay.addWidget(self._update_btn)
+
         lay.addStretch(1)
 
         self._nav_items = nav_items
@@ -183,6 +208,15 @@ class TitleBar(QFrame):
 
     def set_maximized_state(self, maximized: bool) -> None:
         self._max_btn.setIcon(self._icon_restore if maximized else self._icon_max)
+
+    def set_update_available(self, version: str | None) -> None:
+        clean = str(version or "").strip()
+        if clean:
+            self._update_btn.setText(f"New v{clean}")
+            self._update_btn.setToolTip(f"Reistant v{clean} is available. Click to update.")
+            self._update_btn.show()
+        else:
+            self._update_btn.hide()
 
     def mousePressEvent(self, event) -> None:  # type: ignore[override]
         if event.button() == Qt.MouseButton.LeftButton:

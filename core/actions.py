@@ -1,13 +1,15 @@
 """Registers all Phase 1 assistant actions onto ActionDispatcher."""
 
 import os
+from pathlib import Path
 from typing import Any
 
 from core.dispatcher import ActionDispatcher
-from core.identity import format_rei_response
+from core.identity import APP_VERSION, format_rei_response
 from core.logger import ActivityLogger
 from core.models import ActionResponse, ActionSpec, Emotion
 from core.tools import NotesStore, ProfilesStore, ShortcutsStore
+from core.updater import download_and_stage_update, launch_staged_updater
 from platform_layer.base import CommandResult, SystemBackend
 
 
@@ -490,6 +492,39 @@ def register_all_actions(
         cur = backend.get_explorer_visibility().show_extensions
         return f"Current file extensions state: {'Visible' if cur else 'Hidden'}. Switch to {'Hidden' if cur else 'Visible'}?"
 
+    def confirm_app_update(payload: dict[str, Any] | None) -> str:
+        ver = str((payload or {}).get("version", "")).strip() or "latest"
+        return (
+            f"Update Reistant from v{APP_VERSION} to v{ver}. "
+            "The update will be downloaded, applied, and the app will restart automatically."
+        )
+
+    def handle_app_update_apply(payload: dict[str, Any] | None) -> ActionResponse:
+        url = str((payload or {}).get("download_url", "")).strip()
+        ver = str((payload or {}).get("version", "")).strip() or "latest"
+        app_root = Path(__file__).resolve().parent.parent
+        ok, msg, script_path = download_and_stage_update(url, app_root)
+        if not ok or script_path is None:
+            return format_rei_response(
+                "app_update_apply", Emotion.WARNING, "Update Failed", msg, success=False
+            )
+        try:
+            launch_staged_updater(script_path)
+        except OSError as exc:
+            return format_rei_response(
+                "app_update_apply",
+                Emotion.WARNING,
+                "Update Failed",
+                f"Could not launch updater process: {exc}",
+                success=False,
+            )
+        return format_rei_response(
+            "app_update_apply",
+            Emotion.HAPPY,
+            "Applying Update",
+            f"Update to v{ver} staged. Restarting Reistant...",
+        )
+
     registrations: list[tuple[ActionSpec, Any]] = [
         (ActionSpec("system_pulse", "System Pulse", "tools"), handle_system_pulse),
         (ActionSpec("note_add", "Add Quick Note", "tools"), handle_note_add),
@@ -648,6 +683,17 @@ def register_all_actions(
                 confirm_body_fn=confirm_file_delete,
             ),
             handle_file_delete,
+        ),
+        (
+            ActionSpec(
+                "app_update_apply",
+                "Update Reistant",
+                "system",
+                requires_confirm=True,
+                confirm_title="Update Reistant",
+                confirm_body_fn=confirm_app_update,
+            ),
+            handle_app_update_apply,
         ),
     ]
 

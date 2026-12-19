@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
+import zipfile
 
 from PySide6.QtGui import QColor, QImage
 from PySide6.QtWidgets import QApplication
@@ -17,6 +18,7 @@ from core.dispatcher import ActionDispatcher
 from core.logger import ActivityLogger
 from core.models import ActionResponse, Emotion, make_response
 from core.tools import AppSettingsStore, NotesStore, ProfilesStore, ShortcutsStore
+from core.updater import is_newer_version, parse_release_payload, parse_version, stage_update_from_zip
 from platform_layer.base import CommandResult
 import platform_layer.windows as winmod
 from platform_layer.windows import WindowsBackend
@@ -224,6 +226,58 @@ class UiComponentsTests(unittest.TestCase):
                 sc_store.launch("CapCutFile")
                 startfile_mock.assert_called_once_with(str(file_target))
                 popen_mock.assert_not_called()
+
+    def test_updater_versioning_staging_and_titlebar_indicator(self) -> None:
+        self.assertTrue(is_newer_version("v0.1.0", "0.1.0-alpha"))
+        self.assertTrue(is_newer_version("0.1.0-beta", "0.1.0-alpha"))
+        self.assertTrue(is_newer_version("0.2.0-alpha", "0.1.0"))
+        self.assertFalse(is_newer_version("0.1.0-alpha", "0.1.0-alpha"))
+        self.assertFalse(is_newer_version("0.0.9", "0.1.0-alpha"))
+        self.assertIsNotNone(parse_version("v1.2.3-rc1"))
+
+        info = parse_release_payload(
+            {
+                "tag_name": "v0.2.0",
+                "zipball_url": "https://example.com/zipball",
+                "assets": [{"name": "Reistant-0.2.0.zip", "browser_download_url": "https://example.com/rel.zip"}],
+            },
+            current_version="0.1.0-alpha",
+        )
+        self.assertIsNotNone(info)
+        assert info is not None
+        self.assertEqual(info.version, "0.2.0")
+        self.assertEqual(info.download_url, "https://example.com/rel.zip")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            zip_path = t / "pkg.zip"
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("realseezz-Reistant-abc/main.py", "print('ok')\n")
+                zf.writestr("realseezz-Reistant-abc/core/identity.py", "APP_VERSION='0.2.0'\n")
+            ok, msg, script = stage_update_from_zip(
+                zip_path,
+                t / "app",
+                1234,
+                "python.exe",
+                str(t / "app" / "main.py"),
+                t / "stage",
+            )
+            self.assertTrue(ok, msg)
+            self.assertIsNotNone(script)
+            assert script is not None
+            content = script.read_text(encoding="utf-8")
+            self.assertIn("storage", content)
+            self.assertIn("1234", content)
+
+        tb = TitleBar("Reistant", NAV_ITEMS)
+        self.assertTrue(tb._update_btn.isHidden())
+        tb.set_update_available("0.2.0")
+        self.assertFalse(tb._update_btn.isHidden())
+        self.assertEqual(tb._update_btn.text(), "New v0.2.0")
+        clicked: list[bool] = []
+        tb.update_clicked.connect(lambda: clicked.append(True))
+        tb._update_btn.click()
+        self.assertEqual(clicked, [True])
 
 
 if __name__ == "__main__":

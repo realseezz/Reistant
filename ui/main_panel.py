@@ -93,6 +93,7 @@ class MainControlPanel(QWidget):
     overlay_sync_needed = Signal()
     alarm_triggered = Signal(str)
     hotkey_updated = Signal(str, str)
+    update_requested = Signal()
 
     def __init__(
         self,
@@ -153,6 +154,7 @@ class MainControlPanel(QWidget):
 
         self._title_bar = TitleBar(APP_NAME, NAV_ITEMS, self)
         self._title_bar.tab_clicked.connect(self._on_nav_changed)
+        self._title_bar.update_clicked.connect(self.update_requested.emit)
         self._title_bar.minimize_clicked.connect(self.showMinimized)
         self._title_bar.maximize_clicked.connect(self._toggle_maximize)
         self._title_bar.close_clicked.connect(self._on_title_close)
@@ -774,6 +776,9 @@ class MainControlPanel(QWidget):
     def set_hotkey_display(self, action_key: str, combo: str) -> None:
         if action_key == "shortcuts_overlay":
             self._shortcuts_hotkey_btn.set_combo(combo)
+
+    def set_available_update(self, version: str | None) -> None:
+        self._title_bar.set_update_available(version)
 
     def _has_unsaved_app_settings(self) -> bool:
         selected_scale = float(self._scale_combo.currentData() or 1.0)

@@ -15,6 +15,9 @@ storage/shortcut_icons/
 AGENTS.md
 PLAN.md
 
+# Built setup binary (attached to GitHub Releases)
+installer/Reistant-Setup.exe
+
 # IDE / OS
 .vscode/
 .DS_Store

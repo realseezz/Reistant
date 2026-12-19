@@ -15,6 +15,12 @@ A lightweight, Windows-first desktop utility and productivity assistant built wi
 
 ## Requirements & Running
 
+### Quick Install (Windows)
+
+Download `Reistant-Setup.exe` from GitHub Releases and run it. It installs the latest release into `%LocalAppData%\Reistant`, sets up Python 3.10+ (via `winget` if missing) and `.venv`, and creates Desktop & Start Menu shortcuts.
+
+### Manual Run
+
 - **OS:** Windows 10 / 11
 - **Python:** 3.10+ (tested on Python 3.14)
 - **Dependencies:** `PySide6-Essentials`, `psutil`
@@ -47,7 +53,12 @@ Reistant/
 │   ├── logger.py            # Thread-safe JSONL activity logger
 │   ├── models.py            # Emotion, ActionSpec, ActionResponse models
 │   ├── tools.py             # Local JSON stores (Notes, Profiles, Shortcuts, Settings)
+│   ├── updater.py           # GitHub release checker and staged atomic self-updater
 │   └── worker.py            # QThreadPool background worker
+├── installer/
+│   ├── install_reistant.ps1 # Online bootstrapper (latest release, venv, shortcuts)
+│   ├── Reistant-Setup.bat   # Launcher used inside Reistant-Setup.exe
+│   └── build_setup.ps1      # Builds Reistant-Setup.exe via Windows IExpress
 ├── platform_layer/
 │   ├── base.py              # Abstract OS backend contract
 │   └── windows.py           # Windows commands, registry, UAC fallback, telemetry

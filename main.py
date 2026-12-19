@@ -5,16 +5,17 @@ from pathlib import Path
 import subprocess
 import sys
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from core.actions import register_all_actions
 from core.dispatcher import ActionDispatcher
-from core.identity import APP_NAME, format_rei_response
+from core.identity import APP_NAME, APP_VERSION, format_rei_response
 from core.logger import ActivityLogger
 from core.models import Emotion
 from core.tools import AppSettingsStore
+from core.updater import BackgroundUpdateChecker, UpdateInfo
 from platform_layer import get_backend
 from ui.hotkeys import GlobalHotkeyManager
 from ui.main_panel import MainControlPanel
@@ -171,6 +172,36 @@ def main() -> int:
         ok, _ = hotkey_mgr.register("shortcuts_overlay", saved_shortcuts_hk)
         if not ok:
             window.set_hotkey_display("shortcuts_overlay", "")
+
+    available_update: list[UpdateInfo | None] = [None]
+    update_checker = BackgroundUpdateChecker(APP_VERSION, app)
+
+    def on_update_available(info: UpdateInfo) -> None:
+        available_update[0] = info
+        window.set_available_update(info.version)
+
+    def on_update_clicked() -> None:
+        info = available_update[0]
+        if info is None:
+            return
+        dispatcher.trigger(
+            "app_update_apply",
+            payload={"version": info.version, "download_url": info.download_url},
+        )
+
+    def on_dispatcher_response(resp) -> None:
+        if resp.action_id == "app_update_apply" and resp.success:
+            QTimer.singleShot(250, app.quit)
+
+    update_checker.update_available.connect(on_update_available)
+    window.update_requested.connect(on_update_clicked)
+    dispatcher.response_ready.connect(on_dispatcher_response)
+
+    update_timer = QTimer(app)
+    update_timer.setInterval(1 * 60 * 60 * 1000)
+    update_timer.timeout.connect(update_checker.check_async)
+    update_timer.start()
+    update_checker.check_async()
 
     app.aboutToQuit.connect(
         lambda: (hotkey_mgr.unregister_all(), shortcuts_overlay.close(), overlay.close(), backend.set_sleep_prevention(False))
