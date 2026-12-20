@@ -20,8 +20,8 @@ from core.models import ActionResponse, Emotion, make_response
 from core.tools import AppSettingsStore, NotesStore, ProfilesStore, ShortcutsStore, get_storage_dir
 from core.updater import (
     is_newer_version,
+    normalize_version,
     parse_release_payload,
-    parse_version,
     select_latest_release,
     stage_update_from_zip,
 )
@@ -234,12 +234,10 @@ class UiComponentsTests(unittest.TestCase):
                 popen_mock.assert_not_called()
 
     def test_updater_versioning_staging_and_titlebar_indicator(self) -> None:
-        self.assertTrue(is_newer_version("v0.1.0", "0.1.0-alpha"))
+        self.assertTrue(is_newer_version("v0.1.2.2-alpha", "0.1.1-alpha"))
         self.assertTrue(is_newer_version("0.1.0-beta", "0.1.0-alpha"))
-        self.assertTrue(is_newer_version("0.2.0-alpha", "0.1.0"))
-        self.assertFalse(is_newer_version("0.1.0-alpha", "0.1.0-alpha"))
-        self.assertFalse(is_newer_version("0.0.9", "0.1.0-alpha"))
-        self.assertIsNotNone(parse_version("v1.2.3-rc1"))
+        self.assertFalse(is_newer_version("v0.1.2-alpha", "0.1.2-alpha"))
+        self.assertEqual(normalize_version(" V0.1.2.2-Alpha "), "0.1.2.2-alpha")
 
         info = parse_release_payload(
             {
@@ -264,14 +262,24 @@ class UiComponentsTests(unittest.TestCase):
             [
                 {"tag_name": "setup", "zipball_url": "https://example.com/setup.zip"},
                 {"tag_name": "v0.3.0", "draft": True, "zipball_url": "https://example.com/draft.zip"},
-                {"tag_name": "v0.1.0-beta", "zipball_url": "https://example.com/b.zip"},
-                {"tag_name": "v0.2.0", "zipball_url": "https://example.com/v2.zip"},
+                {"tag_name": "v0.1.2.2-alpha", "zipball_url": "https://example.com/latest.zip"},
+                {"tag_name": "v0.1.0-beta", "zipball_url": "https://example.com/older.zip"},
             ],
-            current_version="0.1.0-alpha",
+            current_version="0.1.1-alpha",
         )
         self.assertIsNotNone(selected)
         assert selected is not None
-        self.assertEqual(selected.version, "0.2.0")
+        self.assertEqual(selected.version, "0.1.2.2-alpha")
+
+        self.assertIsNone(
+            select_latest_release(
+                [
+                    {"tag_name": "v0.1.2.2-alpha", "zipball_url": "https://example.com/latest.zip"},
+                    {"tag_name": "v0.1.0-beta", "zipball_url": "https://example.com/older.zip"},
+                ],
+                current_version="0.1.2.2-alpha",
+            )
+        )
 
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)

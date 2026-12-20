@@ -4,7 +4,6 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
@@ -21,12 +20,6 @@ from core.identity import APP_NAME, APP_VERSION
 GITHUB_REPO = "realseezz/Reistant"
 LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=15"
 
-_PRE_RANK = {"alpha": 0, "a": 0, "beta": 1, "b": 1, "rc": 2}
-_VERSION_RE = re.compile(
-    r"^v?(\d+)\.(\d+)\.(\d+)(?:[-._]?(alpha|beta|rc|a|b)[._-]?(\d*))?$",
-    re.IGNORECASE,
-)
-
 
 @dataclass(slots=True, frozen=True)
 class UpdateInfo:
@@ -38,36 +31,24 @@ class UpdateInfo:
     release_notes: str = ""
 
 
-def parse_version(raw: str) -> tuple[int, int, int, int, int] | None:
-    """Parse semver-like strings (e.g. 'v0.1.0-alpha', '0.2.0') into a comparable tuple."""
-    clean = str(raw).strip()
-    m = _VERSION_RE.match(clean)
-    if not m:
-        return None
-    major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
-    pre_tag = (m.group(4) or "").lower()
-    if not pre_tag:
-        return (major, minor, patch, 3, 0)
-    pre_rank = _PRE_RANK.get(pre_tag, 0)
-    pre_num = int(m.group(5)) if m.group(5) else 0
-    return (major, minor, patch, pre_rank, pre_num)
+def normalize_version(raw: str) -> str:
+    """Normalize a version string by trimming whitespace and leading 'v'."""
+    return str(raw).strip().lstrip("vV").lower()
 
 
 def is_newer_version(candidate: str, current: str = APP_VERSION) -> bool:
-    """Return True when candidate is strictly newer than current."""
-    cand_t = parse_version(candidate)
-    curr_t = parse_version(current)
-    if cand_t is None or curr_t is None:
-        return False
-    return cand_t > curr_t
+    """Return True when candidate differs from current version."""
+    cand = normalize_version(candidate)
+    curr = normalize_version(current)
+    return bool(cand and curr and cand != curr)
 
 
-def parse_release_payload(payload: dict, current_version: str = APP_VERSION) -> UpdateInfo | None:
-    """Extract UpdateInfo from a GitHub release JSON dict if newer than current_version."""
+def _extract_release_info(payload: dict) -> UpdateInfo | None:
+    """Extract UpdateInfo from a non-draft, non-setup GitHub release dict."""
     if not isinstance(payload, dict) or payload.get("draft"):
         return None
     tag = str(payload.get("tag_name", "")).strip()
-    if not tag or tag.lower().startswith("setup") or not is_newer_version(tag, current_version):
+    if not tag or tag.lower().startswith("setup"):
         return None
 
     download_url = ""
@@ -94,19 +75,22 @@ def parse_release_payload(payload: dict, current_version: str = APP_VERSION) -> 
     )
 
 
+def parse_release_payload(payload: dict, current_version: str = APP_VERSION) -> UpdateInfo | None:
+    """Extract UpdateInfo if the release version differs from current_version."""
+    info = _extract_release_info(payload)
+    if info is None or not is_newer_version(info.tag_name, current_version):
+        return None
+    return info
+
+
 def select_latest_release(payloads: list[dict], current_version: str = APP_VERSION) -> UpdateInfo | None:
-    """Pick the highest semver app release from a list of GitHub release dicts."""
-    best: UpdateInfo | None = None
-    best_ver: tuple[int, int, int, int, int] | None = None
+    """Inspect the latest app release in the list; return it only if its version differs."""
     for item in payloads:
-        info = parse_release_payload(item, current_version=current_version)
+        info = _extract_release_info(item)
         if info is None:
             continue
-        ver_t = parse_version(info.tag_name)
-        if ver_t is not None and (best_ver is None or ver_t > best_ver):
-            best = info
-            best_ver = ver_t
-    return best
+        return info if is_newer_version(info.tag_name, current_version) else None
+    return None
 
 
 def check_latest_release(current_version: str = APP_VERSION, timeout: float = 8.0) -> UpdateInfo | None:
