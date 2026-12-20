@@ -177,19 +177,32 @@ for ($i = 0; $i -lt 60; $i++) {{
     if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {{ break }}
     Start-Sleep -Milliseconds 250
 }}
+Start-Sleep -Milliseconds 300
 $src = '{src_escaped}'
 $dst = '{dst_escaped}'
 $excluded = @('storage', '.git', '.venv', 'venv', '__pycache__', 'AGENTS.md', 'PLAN.md')
-Get-ChildItem -LiteralPath $src -Force | ForEach-Object {{
-    if ($excluded -contains $_.Name) {{ return }}
-    $targetPath = Join-Path $dst $_.Name
-    if ($_.PSIsContainer) {{
-        Copy-Item -LiteralPath $_.FullName -Destination $dst -Recurse -Force
-    }} else {{
-        Copy-Item -LiteralPath $_.FullName -Destination $targetPath -Force
+try {{
+    if (-not (Test-Path -LiteralPath $dst)) {{
+        New-Item -ItemType Directory -Path $dst -Force | Out-Null
     }}
+    Get-ChildItem -LiteralPath $src -Recurse -File -Force | ForEach-Object {{
+        $rel = $_.FullName.Substring($src.Length).TrimStart('\\', '/')
+        $first = ($rel -split '[\\\\/]')[0]
+        if ($excluded -contains $first) {{ return }}
+        $targetFile = Join-Path $dst $rel
+        $targetDir = Split-Path -Parent $targetFile
+        if ($targetDir -and -not (Test-Path -LiteralPath $targetDir)) {{
+            New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
+        }}
+        Copy-Item -LiteralPath $_.FullName -Destination $targetFile -Force
+    }}
+}} catch {{
+    try {{
+        $errLog = Join-Path $env:TEMP 'reistant_update_error.log'
+        "[$(Get-Date -Format o)] $_" | Add-Content -LiteralPath $errLog -Encoding UTF8
+    }} catch {{}}
 }}
-Start-Process -FilePath '{exe_escaped}' -ArgumentList @('{entry_escaped}') -WorkingDirectory $dst
+Start-Process -FilePath '{exe_escaped}' -ArgumentList @('"{entry_escaped}"') -WorkingDirectory $dst
 Remove-Item -LiteralPath '{stage_escaped}' -Recurse -Force -ErrorAction SilentlyContinue
 """
     script_path.write_text(ps_script, encoding="utf-8")
@@ -241,7 +254,7 @@ def launch_staged_updater(script_path: Path) -> None:
     """Launch the detached PowerShell update script and return immediately."""
     flags = 0
     if sys.platform == "win32":
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     subprocess.Popen(
         [
             "powershell",
