@@ -3,7 +3,7 @@
 from core.models import ActionResponse, Emotion, make_response
 
 APP_NAME = "Reistant"
-APP_VERSION = "0.1.2.4-alpha"
+APP_VERSION = "0.1.3-alpha"
 
 LEGAL_NOTICE_SHORT = (
     "Unofficial, non-commercial fan/utility project. "
