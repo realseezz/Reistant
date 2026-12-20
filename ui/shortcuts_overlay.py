@@ -10,7 +10,7 @@ from core.tools import ShortcutsStore
 from platform_layer.windows import force_foreground_window, unlock_cursor
 from ui.folder_shortcuts import CustomFolderShortcutsWidget
 from ui.positioning import get_active_screen
-from ui.theme import ACCENT_ORANGE, BG_PANEL, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY
+from ui.theme import ACCENT_ORANGE, BG_PANEL, BORDER_SUBTLE, TEXT_PRIMARY
 
 _TILE_SIZE = 84
 _MAX_COLS = 5

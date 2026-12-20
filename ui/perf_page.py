@@ -15,12 +15,11 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
-    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
-from core.identity import format_rei_response
+from core.identity import rei_response
 from core.models import Emotion
 from core.tools import AppSettingsStore
 from platform_layer.base import SystemBackend
@@ -656,4 +655,4 @@ class PerformanceMonitorPage(QWidget):
 
         emotion = Emotion.WARNING if high else Emotion.HAPPY
         detail = f"{disp} ({sub}). {extra}. {note}".replace(".. ", ". ").strip()
-        self.unit_feedback.emit(format_rei_response(f"perf_{unit_id}", emotion, titles[unit_id], detail))
+        self.unit_feedback.emit(rei_response(f"perf_{unit_id}", titles[unit_id], detail, emotion=emotion))

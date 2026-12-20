@@ -31,6 +31,19 @@ def format_note_remaining(due_at: str) -> tuple[str, bool]:
     if hrs > 0:
         return f"{hrs:02d}:{mins:02d}:{s:02d}", False
     return f"{mins:02d}:{s:02d}", False
+def _copy_missing_tree(src: Path, dst: Path) -> None:
+    """Recursively copy missing files from src into dst without overwriting existing data."""
+    dst.mkdir(parents=True, exist_ok=True)
+    for item in src.iterdir():
+        if item.name == ".gitkeep":
+            continue
+        target = dst / item.name
+        if item.is_dir():
+            _copy_missing_tree(item, target)
+        elif not target.exists():
+            shutil.copy2(item, target)
+
+
 def get_storage_dir(app_root: Path | None = None) -> Path:
     """Return persistent storage directory (repo storage/ in dev, %AppData%/Reistant/storage when installed)."""
     root = app_root or Path(__file__).resolve().parent.parent
@@ -47,16 +60,7 @@ def get_storage_dir(app_root: Path | None = None) -> Path:
     legacy = root / "storage"
     if legacy.is_dir() and legacy.resolve() != target.resolve():
         try:
-            target.mkdir(parents=True, exist_ok=True)
-            for item in legacy.iterdir():
-                if item.name == ".gitkeep":
-                    continue
-                dest = target / item.name
-                if item.is_dir():
-                    if not dest.exists():
-                        shutil.copytree(item, dest)
-                elif not dest.exists():
-                    shutil.copy2(item, dest)
+            _copy_missing_tree(legacy, target)
         except OSError:
             pass
     return target
@@ -68,6 +72,21 @@ DEFAULT_SHORTCUTS_PATH = _STORAGE_DIR / "shortcuts.json"
 DEFAULT_SETTINGS_PATH = _STORAGE_DIR / "settings.json"
 DEFAULT_SNIPPETS_PATH = _STORAGE_DIR / "snippets.json"
 DEFAULT_PROFILES_PATH = _STORAGE_DIR / "profiles.json"
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Write text atomically via a temp file + os.replace so taskkill cannot corrupt JSON."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex[:6]}.tmp")
+    try:
+        tmp_path.write_text(content, encoding="utf-8")
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
 
 class _JsonListStore:
@@ -90,11 +109,7 @@ class _JsonListStore:
     def save(self, items: list[dict[str, Any]]) -> bool:
         try:
             with self._lock:
-                self._path.parent.mkdir(parents=True, exist_ok=True)
-                self._path.write_text(
-                    json.dumps(items, ensure_ascii=False, indent=2),
-                    encoding="utf-8",
-                )
+                _atomic_write_text(self._path, json.dumps(items, ensure_ascii=False, indent=2))
             return True
         except OSError:
             return False
@@ -159,6 +174,9 @@ class NotesStore:
         overlay: bool = False,
         is_task: bool = True,
         due_at: str = "",
+        repeat_seconds: int = 0,
+        font_family: str = "",
+        color: str = "",
     ) -> dict[str, Any]:
         clean = text.strip()
         if not clean:
@@ -174,6 +192,9 @@ class NotesStore:
             "is_task": bool(is_task),
             "done": False,
             "due_at": due_at.strip(),
+            "repeat_seconds": max(0, int(repeat_seconds)),
+            "font_family": str(font_family).strip(),
+            "color": str(color).strip(),
             "alarm_notified": False,
         }
         notes.append(entry)
@@ -205,6 +226,15 @@ class NotesStore:
             if "due_at" not in item:
                 item["due_at"] = ""
                 changed = True
+            if "repeat_seconds" not in item:
+                item["repeat_seconds"] = 0
+                changed = True
+            if "font_family" not in item:
+                item["font_family"] = ""
+                changed = True
+            if "color" not in item:
+                item["color"] = ""
+                changed = True
             if "alarm_notified" not in item:
                 item["alarm_notified"] = False
                 changed = True
@@ -228,6 +258,9 @@ class NotesStore:
         overlay: bool | None = None,
         is_task: bool | None = None,
         due_at: str | None = None,
+        repeat_seconds: int | None = None,
+        font_family: str | None = None,
+        color: str | None = None,
         alarm_notified: bool | None = None,
     ) -> bool:
         notes = self.list_notes(limit=0)
@@ -250,6 +283,12 @@ class NotesStore:
                     if clean_due != item.get("due_at", ""):
                         item["due_at"] = clean_due
                         item["alarm_notified"] = False
+                if repeat_seconds is not None:
+                    item["repeat_seconds"] = max(0, int(repeat_seconds))
+                if font_family is not None:
+                    item["font_family"] = str(font_family).strip()
+                if color is not None:
+                    item["color"] = str(color).strip()
                 if alarm_notified is not None:
                     item["alarm_notified"] = bool(alarm_notified)
                 self._store.save(notes)
@@ -289,8 +328,16 @@ class NotesStore:
             except ValueError:
                 continue
             if now_dt >= due_dt:
-                item["alarm_notified"] = True
                 triggered.append(dict(item))
+                rep = int(item.get("repeat_seconds", 0) or 0)
+                if rep > 0:
+                    next_due = due_dt + timedelta(seconds=rep)
+                    while next_due <= now_dt:
+                        next_due += timedelta(seconds=rep)
+                    item["due_at"] = next_due.isoformat(timespec="seconds")
+                    item["alarm_notified"] = False
+                else:
+                    item["alarm_notified"] = True
                 changed = True
         if changed:
             self._store.save(notes)
@@ -332,14 +379,27 @@ class ShortcutsStore:
     """Manages user-defined quick shortcuts (apps, folders, URLs)."""
 
     def __init__(self, path: Path = DEFAULT_SHORTCUTS_PATH) -> None:
+        self._path = path
         self._store = _JsonListStore(path)
+
+    def _resolve_icon(self, raw_icon: str) -> str:
+        clean = str(raw_icon or "").strip()
+        if not clean:
+            return ""
+        p = Path(clean)
+        if p.exists():
+            return clean
+        fallback = self._path.parent / "shortcut_icons" / p.name
+        if fallback.exists():
+            return str(fallback)
+        return clean
 
     def list_shortcuts(self) -> list[dict[str, str]]:
         return [
             {
                 "name": str(item.get("name", "")),
                 "target": str(item.get("target", "")),
-                "icon": str(item.get("icon", "")),
+                "icon": self._resolve_icon(str(item.get("icon", ""))),
             }
             for item in self._store.load()
             if item.get("name") and item.get("target")
@@ -398,8 +458,7 @@ class AppSettingsStore:
     def save(self, data: dict[str, Any]) -> bool:
         try:
             with self._lock:
-                self._path.parent.mkdir(parents=True, exist_ok=True)
-                self._path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+                _atomic_write_text(self._path, json.dumps(data, ensure_ascii=False, indent=2))
             return True
         except OSError:
             return False
@@ -451,22 +510,86 @@ class AppSettingsStore:
         raw = self.load().get("overlay_scale", 1.0)
         try:
             val = float(raw)
-            return max(0.7, min(2.5, round(val, 2)))
+            return max(0.3, min(8.0, round(val, 2)))
         except (TypeError, ValueError):
             return 1.0
 
     def set_overlay_scale(self, scale: float) -> bool:
         data = self.load()
-        data["overlay_scale"] = max(0.7, min(2.5, round(float(scale), 2)))
+        data["overlay_scale"] = max(0.3, min(8.0, round(float(scale), 2)))
         return self.save(data)
 
     def get_theme(self) -> str:
         raw = str(self.load().get("theme", "Rei Dark")).strip()
-        return raw or "Rei Dark"
+        if not raw or raw == "Rei Dark":
+            return "Rei Dark"
+        if raw in self.get_custom_themes():
+            return raw
+        return "Rei Dark"
 
     def set_theme(self, theme_name: str) -> bool:
         data = self.load()
-        data["theme"] = str(theme_name).strip() or "Rei Dark"
+        cleaned = str(theme_name).strip()
+        customs = self.get_custom_themes()
+        data["theme"] = cleaned if cleaned in customs else "Rei Dark"
+        return self.save(data)
+
+    def get_custom_themes(self) -> dict[str, dict[str, str]]:
+        raw = self.load().get("custom_themes", {})
+        if not isinstance(raw, dict):
+            return {}
+        result: dict[str, dict[str, str]] = {}
+        for name, pal in raw.items():
+            clean_name = str(name).strip()
+            if not clean_name or clean_name == "Rei Dark" or not isinstance(pal, dict):
+                continue
+            result[clean_name] = {str(k): str(v).strip() for k, v in pal.items() if str(k).strip() and str(v).strip()}
+        return result
+
+    def save_custom_theme(self, name: str, palette: dict[str, str]) -> bool:
+        clean_name = str(name).strip()
+        if not clean_name or clean_name == "Rei Dark":
+            return False
+        data = self.load()
+        customs = self.get_custom_themes()
+        customs[clean_name] = {str(k): str(v).strip() for k, v in palette.items() if str(k).strip() and str(v).strip()}
+        data["custom_themes"] = customs
+        data["theme"] = clean_name
+        data["theme_overrides"] = dict(customs[clean_name])
+        return self.save(data)
+
+    def delete_custom_theme(self, name: str) -> bool:
+        clean_name = str(name).strip()
+        data = self.load()
+        customs = self.get_custom_themes()
+        if clean_name not in customs:
+            return False
+        customs.pop(clean_name)
+        data["custom_themes"] = customs
+        if str(data.get("theme", "")).strip() == clean_name or not customs:
+            data["theme"] = "Rei Dark"
+            data["theme_overrides"] = {}
+        return self.save(data)
+
+    def get_theme_overrides(self) -> dict[str, str]:
+        raw = self.load().get("theme_overrides", {})
+        if not isinstance(raw, dict):
+            return {}
+        return {str(k): str(v).strip() for k, v in raw.items() if str(k).strip() and str(v).strip()}
+
+    def set_theme_overrides(self, palette: dict[str, str] | None) -> bool:
+        data = self.load()
+        if palette:
+            data["theme_overrides"] = {str(k): str(v).strip() for k, v in palette.items() if str(k).strip() and str(v).strip()}
+        else:
+            data["theme_overrides"] = {}
+        return self.save(data)
+
+    def reset_theme_to_default(self) -> bool:
+        """Reset active theme and color overrides to Rei Dark while preserving saved custom themes."""
+        data = self.load()
+        data["theme"] = "Rei Dark"
+        data["theme_overrides"] = {}
         return self.save(data)
 
     def get_minimize_on_close(self) -> bool:
@@ -513,6 +636,23 @@ class AppSettingsStore:
         else:
             hotkeys.pop(key, None)
         data["hotkeys"] = hotkeys
+        return self.save(data)
+
+    def get_notes_font_family(self) -> str:
+        raw = str(self.load().get("notes_font_family", "Segoe UI")).strip()
+        return raw or "Segoe UI"
+
+    def set_notes_font_family(self, family: str) -> bool:
+        data = self.load()
+        data["notes_font_family"] = str(family).strip() or "Segoe UI"
+        return self.save(data)
+
+    def get_notes_color(self) -> str:
+        return str(self.load().get("notes_color", "")).strip()
+
+    def set_notes_color(self, color: str) -> bool:
+        data = self.load()
+        data["notes_color"] = str(color).strip()
         return self.save(data)
 
 

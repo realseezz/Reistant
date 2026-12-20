@@ -1,6 +1,5 @@
 """System-wide Windows hotkey manager using RegisterHotKey and QAbstractNativeEventFilter."""
 
-import ctypes
 from ctypes import wintypes
 import sys
 
@@ -208,6 +207,7 @@ class HotkeyRecorderButton(QPushButton):
     """Inline button that records a 2-3 key global hotkey combination on click."""
 
     combo_recorded = Signal(str)
+    recording_started = Signal()
 
     def __init__(self, initial_combo: str = "", parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -237,10 +237,14 @@ class HotkeyRecorderButton(QPushButton):
         if self._recording:
             self._cancel_recording()
             return
+        had_combo = bool(self._combo)
+        self._combo = ""
         self._recording = True
         self._refresh_label()
         self.setFocus(Qt.FocusReason.MouseFocusReason)
         self.grabKeyboard()
+        if had_combo:
+            self.recording_started.emit()
 
     def _cancel_recording(self) -> None:
         if self._recording:

@@ -2,16 +2,13 @@
 
 from pathlib import Path
 
-from PySide6.QtCore import QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QIcon, QPainter, QPainterPath, QPixmap
+from PySide6.QtCore import QRectF, Qt, Signal
+from PySide6.QtGui import QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import (
-    QDialog,
-    QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
     QMenu,
     QPushButton,
     QScrollArea,
@@ -20,117 +17,13 @@ from PySide6.QtWidgets import (
 )
 
 from core.tools import ShortcutsStore
-from ui.theme import ACCENT_ORANGE, BG_DARK, BG_PANEL, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, button_qss
+from ui.theme import ACCENT_ORANGE, BG_DARK, BG_PANEL, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY
 
-_TILE_SIZE = 84
-_GRID_COLS = 3
-
-
-class AddFolderShortcutDialog(QDialog):
-    """Modal dialog for adding or editing a folder shortcut."""
-
-    def __init__(
-        self,
-        parent: QWidget | None = None,
-        *,
-        initial: dict[str, str] | None = None,
-    ) -> None:
-        super().__init__(parent)
-        self.setWindowTitle("Edit Folder Shortcut" if initial else "Add Folder Shortcut")
-        self.resize(420, 220)
-        self.setStyleSheet(
-            f"""
-            QDialog {{ background-color: {BG_DARK}; color: {TEXT_PRIMARY}; }}
-            QLabel {{ color: {TEXT_PRIMARY}; background: transparent; }}
-            QLineEdit {{
-                background-color: {BG_PANEL};
-                border: 1px solid {BORDER_SUBTLE};
-                border-radius: 6px;
-                padding: 6px 8px;
-                color: {TEXT_PRIMARY};
-            }}
-            """
-        )
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(10)
-
-        # Folder path
-        layout.addWidget(QLabel("Folder / Target Path:", self))
-        path_row = QHBoxLayout()
-        self._path_edit = QLineEdit(self)
-        self._path_edit.setPlaceholderText("C:\\Users\\... or folder path")
-        browse_dir_btn = QPushButton("Browse...", self)
-        browse_dir_btn.setStyleSheet(button_qss())
-        browse_dir_btn.clicked.connect(self._browse_folder)
-        path_row.addWidget(self._path_edit, 1)
-        path_row.addWidget(browse_dir_btn)
-        layout.addLayout(path_row)
-
-        # Name
-        layout.addWidget(QLabel("Shortcut Name:", self))
-        self._name_edit = QLineEdit(self)
-        self._name_edit.setPlaceholderText("e.g. Projects")
-        layout.addWidget(self._name_edit)
-
-        # Icon image
-        layout.addWidget(QLabel("Icon Image (Optional):", self))
-        icon_row = QHBoxLayout()
-        self._icon_edit = QLineEdit(self)
-        self._icon_edit.setPlaceholderText("Optional .png / .jpg / .ico / .svg")
-        browse_icon_btn = QPushButton("Browse...", self)
-        browse_icon_btn.setStyleSheet(button_qss())
-        browse_icon_btn.clicked.connect(self._browse_icon)
-        icon_row.addWidget(self._icon_edit, 1)
-        icon_row.addWidget(browse_icon_btn)
-        layout.addLayout(icon_row)
-
-        # Actions
-        btn_row = QHBoxLayout()
-        btn_row.addStretch(1)
-        cancel_btn = QPushButton("Cancel", self)
-        cancel_btn.setStyleSheet(button_qss())
-        cancel_btn.clicked.connect(self.reject)
-        save_btn = QPushButton("Save", self)
-        save_btn.setStyleSheet(button_qss(primary=True))
-        save_btn.clicked.connect(self._on_save)
-        btn_row.addWidget(cancel_btn)
-        btn_row.addWidget(save_btn)
-        layout.addLayout(btn_row)
-
-        if initial:
-            self._path_edit.setText(initial.get("target", ""))
-            self._name_edit.setText(initial.get("name", ""))
-            self._icon_edit.setText(initial.get("icon", ""))
-
-    def values(self) -> tuple[str, str, str]:
-        return (
-            self._name_edit.text().strip(),
-            self._path_edit.text().strip(),
-            self._icon_edit.text().strip(),
-        )
-
-    def _browse_folder(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "Select Folder")
-        if folder:
-            self._path_edit.setText(folder)
-            if not self._name_edit.text().strip():
-                self._name_edit.setText(Path(folder).name or folder)
-
-    def _browse_icon(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(
-            self,
-            "Select Icon Image",
-            "",
-            "Images (*.png *.jpg *.jpeg *.ico *.svg *.webp);;All Files (*)",
-        )
-        if path:
-            self._icon_edit.setText(path)
-
-    def _on_save(self) -> None:
-        if self._name_edit.text().strip() and self._path_edit.text().strip():
-            self.accept()
+_BASE_TILE_SIZE = 84
+_MIN_TILE_SIZE = 72
+_MAX_TILE_SIZE = 96
+_GRID_SPACING = 10
+_GRID_MARGIN = 10
 
 
 class CustomFolderShortcutsWidget(QFrame):
@@ -190,7 +83,49 @@ class CustomFolderShortcutsWidget(QFrame):
         self._scroll.setWidget(self._grid_host)
 
         root.addWidget(self._scroll)
+        self._tile_widgets: list[QWidget] = []
+        self._last_cols = 0
+        self._last_tile_size = _BASE_TILE_SIZE
         self.refresh_tiles()
+
+    def _compute_grid_metrics(self) -> tuple[int, int]:
+        vw = self._scroll.viewport().width()
+        if vw <= 40:
+            vw = max(300, self.width() - 24)
+        avail_w = max(80, vw - (_GRID_MARGIN * 2))
+        ideal_step = _BASE_TILE_SIZE + 6 + _GRID_SPACING
+        cols = max(1, round((avail_w + _GRID_SPACING) / ideal_step))
+        cell_w = (avail_w - (cols - 1) * _GRID_SPACING) // cols
+        tile_size = max(_MIN_TILE_SIZE, min(_MAX_TILE_SIZE, cell_w - 6))
+        while cols > 1 and (cols * (tile_size + 6) + (cols - 1) * _GRID_SPACING) > avail_w:
+            cols -= 1
+            cell_w = (avail_w - (cols - 1) * _GRID_SPACING) // cols
+            tile_size = max(_MIN_TILE_SIZE, min(_MAX_TILE_SIZE, cell_w - 6))
+        return cols, tile_size
+
+    def _relayout_grid(self, *, force: bool = False) -> None:
+        cols, tile_size = self._compute_grid_metrics()
+        if not force and cols == self._last_cols and tile_size == self._last_tile_size:
+            return
+        self._last_cols = cols
+        self._last_tile_size = tile_size
+        for idx, widget in enumerate(self._tile_widgets):
+            widget.setFixedWidth(tile_size + 6)
+            btn = widget.findChild(QPushButton)
+            if btn is not None:
+                btn.setFixedSize(tile_size, tile_size)
+                lbl = btn.findChild(QLabel)
+                if lbl is not None:
+                    lbl.setFixedSize(tile_size - 2, tile_size - 2)
+                    orig_pm = lbl.property("orig_pm")
+                    if isinstance(orig_pm, QPixmap) and not orig_pm.isNull():
+                        lbl.setPixmap(self._rounded_square_pixmap(orig_pm, tile_size - 2, radius=11))
+            self._grid.addWidget(widget, idx // cols, idx % cols)
+
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        if self._tile_widgets:
+            self._relayout_grid()
 
     def refresh_tiles(self) -> None:
         while self._grid.count():
@@ -198,25 +133,27 @@ class CustomFolderShortcutsWidget(QFrame):
             widget = item.widget()
             if widget is not None:
                 widget.deleteLater()
+        self._tile_widgets.clear()
 
+        _cols, tile_size = self._compute_grid_metrics()
         items = self._store.list_shortcuts()
-        for idx, entry in enumerate(items):
-            tile = self._build_shortcut_tile(entry["name"], entry["target"], entry.get("icon", ""))
-            self._grid.addWidget(tile, idx // _GRID_COLS, idx % _GRID_COLS)
+        for entry in items:
+            self._tile_widgets.append(
+                self._build_shortcut_tile(entry["name"], entry["target"], entry.get("icon", ""), tile_size)
+            )
+        self._tile_widgets.append(self._build_plus_tile(tile_size))
+        self._relayout_grid(force=True)
 
-        plus_idx = len(items)
-        self._grid.addWidget(self._build_plus_tile(), plus_idx // _GRID_COLS, plus_idx % _GRID_COLS)
-
-    def _build_plus_tile(self) -> QWidget:
+    def _build_plus_tile(self, tile_size: int = _BASE_TILE_SIZE) -> QWidget:
         wrap = QWidget(self._grid_host)
-        wrap.setFixedWidth(_TILE_SIZE + 6)
+        wrap.setFixedWidth(tile_size + 6)
         wlay = QVBoxLayout(wrap)
         wlay.setContentsMargins(0, 0, 0, 0)
         wlay.setSpacing(4)
         wlay.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
 
         btn = QPushButton("+", wrap)
-        btn.setFixedSize(_TILE_SIZE, _TILE_SIZE)
+        btn.setFixedSize(tile_size, tile_size)
         btn.setToolTip("Add folder shortcut")
         btn.setStyleSheet(
             f"""
@@ -245,36 +182,41 @@ class CustomFolderShortcutsWidget(QFrame):
 
     @staticmethod
     def _rounded_square_pixmap(src: QPixmap, size: int, radius: int = 11) -> QPixmap:
+        dpr = 2.0
+        px = int(size * dpr)
+        pr = radius * dpr
         scaled = src.scaled(
-            size,
-            size,
+            px,
+            px,
             Qt.AspectRatioMode.KeepAspectRatioByExpanding,
             Qt.TransformationMode.SmoothTransformation,
         )
-        cx = max(0, (scaled.width() - size) // 2)
-        cy = max(0, (scaled.height() - size) // 2)
-        cropped = scaled.copy(cx, cy, size, size)
-        out = QPixmap(size, size)
+        cx = max(0, (scaled.width() - px) // 2)
+        cy = max(0, (scaled.height() - px) // 2)
+        cropped = scaled.copy(cx, cy, px, px)
+        out = QPixmap(px, px)
         out.fill(Qt.GlobalColor.transparent)
         painter = QPainter(out)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         path = QPainterPath()
-        path.addRoundedRect(QRectF(0, 0, size, size), radius, radius)
+        path.addRoundedRect(QRectF(0, 0, px, px), pr, pr)
         painter.setClipPath(path)
         painter.drawPixmap(0, 0, cropped)
         painter.end()
+        out.setDevicePixelRatio(dpr)
         return out
 
-    def _build_shortcut_tile(self, name: str, target: str, icon_path: str) -> QWidget:
+    def _build_shortcut_tile(self, name: str, target: str, icon_path: str, tile_size: int = _BASE_TILE_SIZE) -> QWidget:
         wrap = QWidget(self._grid_host)
-        wrap.setFixedWidth(_TILE_SIZE + 6)
+        wrap.setFixedWidth(tile_size + 6)
         wlay = QVBoxLayout(wrap)
         wlay.setContentsMargins(0, 0, 0, 0)
         wlay.setSpacing(4)
         wlay.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
 
         tile = QPushButton(wrap)
-        tile.setFixedSize(_TILE_SIZE, _TILE_SIZE)
+        tile.setFixedSize(tile_size, tile_size)
         tile.setToolTip(f"{name}\n{target}\n(Right-click to edit or remove)")
         tile.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         tile.customContextMenuRequested.connect(
@@ -306,8 +248,9 @@ class CustomFolderShortcutsWidget(QFrame):
 
         pm = QPixmap(icon_path) if icon_path and Path(icon_path).exists() else QPixmap()
         if not pm.isNull():
-            icon_lbl.setFixedSize(_TILE_SIZE - 2, _TILE_SIZE - 2)
-            icon_lbl.setPixmap(self._rounded_square_pixmap(pm, _TILE_SIZE - 2, radius=11))
+            icon_lbl.setProperty("orig_pm", pm)
+            icon_lbl.setFixedSize(tile_size - 2, tile_size - 2)
+            icon_lbl.setPixmap(self._rounded_square_pixmap(pm, tile_size - 2, radius=11))
         else:
             icon_lbl.setText("[DIR]")
             icon_lbl.setStyleSheet(

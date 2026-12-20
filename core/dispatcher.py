@@ -5,9 +5,9 @@ from typing import Any
 
 from PySide6.QtCore import QObject, QThreadPool, Signal
 
-from core.identity import format_confirm_prompt, format_rei_response
+from core.identity import format_confirm_prompt, rei_response
 from core.logger import ActivityLogger
-from core.models import ActionResponse, ActionSpec, Emotion
+from core.models import ActionResponse, ActionSpec
 from core.worker import ActionWorker
 
 ActionHandler = Callable[[dict[str, Any] | None], ActionResponse]
@@ -55,12 +55,12 @@ class ActionDispatcher(QObject):
     def _reject_if_busy(self, action_id: str) -> bool:
         if not self.is_busy():
             return False
-        busy_resp = format_rei_response(
+        busy_resp = rei_response(
             action_id,
-            Emotion.WARNING,
             "Operation In Progress",
             "Another operation is currently executing. Wait for completion before starting a new one.",
             success=False,
+            warning=True,
         )
         self.busy_rejected.emit(busy_resp)
         return True
@@ -72,12 +72,12 @@ class ActionDispatcher(QObject):
         try:
             resp = fn()
         except Exception as exc:
-            resp = format_rei_response(
+            resp = rei_response(
                 action_id,
-                Emotion.WARNING,
                 action_id,
                 f"Operation failed: {exc}",
                 success=False,
+                warning=True,
             )
         self._finalize_response(resp)
         return True
@@ -94,12 +94,12 @@ class ActionDispatcher(QObject):
             return
         entry = self._registry.get(action_id)
         if entry is None:
-            resp = format_rei_response(
+            resp = rei_response(
                 action_id,
-                Emotion.WARNING,
                 "Unknown Command",
                 f"No action is registered under ID '{action_id}'.",
                 success=False,
+                warning=True,
             )
             self._finalize_response(resp)
             return

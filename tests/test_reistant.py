@@ -4,7 +4,6 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
-import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -15,6 +14,8 @@ from PySide6.QtWidgets import QApplication
 
 from core.actions import register_all_actions
 from core.dispatcher import ActionDispatcher
+from core.identity import rei_response, resolve_emotion
+from core.instance_lock import SingleInstanceGuard
 from core.logger import ActivityLogger
 from core.models import ActionResponse, Emotion, make_response
 from core.tools import AppSettingsStore, NotesStore, ProfilesStore, ShortcutsStore, get_storage_dir
@@ -28,10 +29,12 @@ from core.updater import (
 from platform_layer.base import CommandResult
 import platform_layer.windows as winmod
 from platform_layer.windows import WindowsBackend
-from ui.hotkeys import parse_hotkey_combo
+from ui.hotkeys import HotkeyRecorderButton, parse_hotkey_combo
+from ui.notes_widget import QuickNotesWidget
+from ui.overlay_widget import _build_overlay_lines, _measure_overlay_size
 from ui.rei_widgets import SquareCropWidget
 from ui.shortcuts_overlay import QuickShortcutsOverlay
-from ui.theme import THEME_NAMES, THEMES
+from ui.theme import DEFAULT_THEME_NAME, REI_DARK_PALETTE, THEME_NAMES, THEMES, resolve_active_palette
 from ui.title_bar import NAV_ITEMS, TitleBar, load_nav_icon, load_themed_svg_icon
 
 
@@ -59,6 +62,14 @@ class CoreStoresTests(unittest.TestCase):
             self.assertEqual(triggered[0]["id"], n["id"])
             self.assertEqual(ns.check_due_notes(), [])
 
+            rep = ns.add_note("Hydrate", due_at=past_due, repeat_seconds=60)
+            rep_trig = ns.check_due_notes()
+            self.assertEqual(len(rep_trig), 1)
+            self.assertEqual(rep_trig[0]["id"], rep["id"])
+            updated_rep = next(i for i in ns.list_notes(limit=0) if i["id"] == rep["id"])
+            self.assertFalse(updated_rep["alarm_notified"])
+            self.assertGreater(updated_rep["due_at"], past_due)
+
     def test_profiles_empty_and_crud(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ps = ProfilesStore(Path(tmp) / "profiles.json")
@@ -75,13 +86,17 @@ class CoreStoresTests(unittest.TestCase):
     def test_settings_persistence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             s = AppSettingsStore(Path(tmp) / "settings.json")
-            s.set_theme("Miku Blue (Dark)")
+            s.save_custom_theme("My Custom", {"ACCENT_ORANGE": "#39C5BB"})
             s.set_gui_scale(1.25)
             s.set_minimize_on_close(False)
             s.set_perf_interval_sec(5)
             s.set_overlay_scale(1.6)
             s.set_overlay_pos(120, 80)
-            self.assertEqual(s.get_theme(), "Miku Blue (Dark)")
+            s.set_notes_font_family("Consolas")
+            s.set_notes_color("#39C5BB")
+            self.assertEqual(s.get_theme(), "My Custom")
+            self.assertEqual(s.get_notes_font_family(), "Consolas")
+            self.assertEqual(s.get_notes_color(), "#39C5BB")
             self.assertAlmostEqual(s.get_gui_scale(), 1.25)
             self.assertFalse(s.get_minimize_on_close())
             self.assertEqual(s.get_perf_interval_sec(), 5)
@@ -165,9 +180,44 @@ class UiComponentsTests(unittest.TestCase):
         cls._app = QApplication.instance() or QApplication([])
 
     def test_themes_and_svg_title_bar(self) -> None:
-        self.assertEqual(len(THEME_NAMES), 10)
+        self.assertEqual(THEME_NAMES, (DEFAULT_THEME_NAME,))
+        required_keys = (
+            "BG_SIDEBAR",
+            "BG_DARK",
+            "BG_PANEL",
+            "BORDER_SUBTLE",
+            "TEXT_PRIMARY",
+            "TEXT_MUTED",
+            "ACCENT_ORANGE",
+            "ACCENT_HOVER",
+            "BTN_HOVER",
+            "PRIMARY_FG",
+        )
         for name, pal in THEMES.items():
-            self.assertEqual(pal["TEXT_PRIMARY"], pal["ACCENT_ORANGE"], name)
+            for key in required_keys:
+                self.assertTrue(pal[key].startswith("#"), f"{name}:{key}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            st = AppSettingsStore(Path(tmp) / "settings.json")
+            self.assertEqual(st.get_theme(), DEFAULT_THEME_NAME)
+            self.assertEqual(resolve_active_palette(st), REI_DARK_PALETTE)
+
+            custom_pal = dict(REI_DARK_PALETTE)
+            custom_pal["ACCENT_ORANGE"] = "#39C5BB"
+            self.assertTrue(st.save_custom_theme("MyMiku", custom_pal))
+            self.assertEqual(st.get_theme(), "MyMiku")
+            self.assertEqual(resolve_active_palette(st)["ACCENT_ORANGE"], "#39C5BB")
+
+            # Reset to Rei Dark without deleting saved custom themes
+            self.assertTrue(st.reset_theme_to_default())
+            self.assertEqual(st.get_theme(), DEFAULT_THEME_NAME)
+            self.assertIn("MyMiku", st.get_custom_themes())
+            self.assertEqual(resolve_active_palette(st), REI_DARK_PALETTE)
+
+            # Deleting all saved custom themes falls back to Rei Dark
+            self.assertTrue(st.delete_custom_theme("MyMiku"))
+            self.assertEqual(st.get_custom_themes(), {})
+            self.assertEqual(st.get_theme(), DEFAULT_THEME_NAME)
 
         for label, stem, code in NAV_ITEMS:
             self.assertFalse(load_nav_icon(stem, code, "#FF6B2B").isNull(), label)
@@ -187,6 +237,10 @@ class UiComponentsTests(unittest.TestCase):
         cropped = cw.cropped_image()
         self.assertEqual(cropped.width(), cropped.height())
         self.assertGreater(cropped.width(), 0)
+        cw.set_zoom(2.0)
+        zoomed = cw.cropped_image()
+        self.assertEqual(zoomed.width(), zoomed.height())
+        self.assertLess(zoomed.width(), cropped.width())
 
     def test_hotkey_parser_storage_and_shortcuts_overlay(self) -> None:
         self.assertIsNotNone(parse_hotkey_combo("Ctrl+Alt+S"))
@@ -327,6 +381,72 @@ class UiComponentsTests(unittest.TestCase):
                 resolved = get_storage_dir(inst_root)
                 self.assertEqual(resolved, fake_appdata / "Reistant" / "storage")
                 self.assertTrue((resolved / "settings.json").exists())
+
+                (inst_root / "storage" / "shortcut_icons").mkdir(parents=True, exist_ok=True)
+                (inst_root / "storage" / "shortcut_icons" / "demo.png").write_bytes(b"png")
+                resolved2 = get_storage_dir(inst_root)
+                self.assertTrue((resolved2 / "shortcut_icons" / "demo.png").exists())
+
+                sc_store = ShortcutsStore(resolved2 / "shortcuts.json")
+                sc_store.add_shortcut("Demo", str(t), icon=str(inst_root / "storage" / "shortcut_icons" / "demo.png"))
+                (inst_root / "storage" / "shortcut_icons" / "demo.png").unlink()
+                loaded = sc_store.list_shortcuts()
+                self.assertEqual(Path(loaded[0]["icon"]).resolve(), (resolved2 / "shortcut_icons" / "demo.png").resolve())
+
+        btn = HotkeyRecorderButton("Ctrl+Alt+S")
+        cleared: list[bool] = []
+        btn.recording_started.connect(lambda: cleared.append(True))
+        btn._start_recording()
+        self.assertEqual(btn.combo(), "")
+        self.assertEqual(cleared, [True])
+        btn._cancel_recording()
+        self.assertEqual(btn.text(), "Click to set...")
+
+    def test_single_instance_guard(self) -> None:
+        key = f"ReistantTestLock_{os.getpid()}"
+        activated: list[bool] = []
+        primary = SingleInstanceGuard(key=key)
+        secondary = SingleInstanceGuard(key=key)
+        try:
+            self.assertTrue(primary.try_acquire(lambda: activated.append(True)))
+            self.assertFalse(secondary.try_acquire())
+            QApplication.processEvents()
+            self.assertEqual(activated, [True])
+        finally:
+            secondary.release()
+            primary.release()
+
+    def test_central_emotion_policy(self) -> None:
+        self.assertEqual(resolve_emotion(success=True), Emotion.HAPPY)
+        self.assertEqual(resolve_emotion(success=False), Emotion.IDLE)
+        self.assertEqual(resolve_emotion(success=False, warning=True), Emotion.WARNING)
+        self.assertEqual(resolve_emotion(requires_confirm=True), Emotion.WARNING)
+        self.assertEqual(rei_response("a", "T", "D").emotion, Emotion.HAPPY)
+        self.assertEqual(rei_response("a", "T", "D", success=False).emotion, Emotion.IDLE)
+        self.assertEqual(rei_response("a", "T", "D", success=False, warning=True).emotion, Emotion.WARNING)
+
+    def test_notes_timing_and_overlay_font_scaling(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            ns = NotesStore(t / "notes.json")
+            st = AppSettingsStore(t / "settings.json")
+            st.set_notes_font_family("Consolas")
+            st.set_notes_color("#39C5BB")
+            ns.add_note("Overlay Note", overlay=True, font_family="Consolas", color="#39C5BB")
+
+            nw = QuickNotesWidget(ns, settings=st)
+            nw.set_timing_spec("in", amount=5000, unit="sec", repeat=True)
+            due_at, rep = nw._compute_timing_values()
+            self.assertTrue(bool(due_at))
+            self.assertEqual(rep, 5000)
+
+            lines = _build_overlay_lines(ns)
+            self.assertEqual(lines[0][1].name().upper(), "#39C5BB")
+            self.assertEqual(lines[0][3], "Consolas")
+            w1, h1 = _measure_overlay_size(lines, scale=1.0)
+            w2, h2 = _measure_overlay_size(lines, scale=2.0)
+            self.assertGreater(w2, w1)
+            self.assertGreater(h2, h1)
 
 
 if __name__ == "__main__":

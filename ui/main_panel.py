@@ -1,21 +1,22 @@
 """Windowed desktop assistant UI: left sidebar, center pages, right Rei panel."""
 
 from collections.abc import Callable
+from ctypes import wintypes
+from datetime import datetime, timedelta
 import hashlib
-import html
+import json
 from pathlib import Path
 import sys
 from typing import Any
 import uuid
 
-from PySide6.QtCore import QEvent, QPoint, QRect, QSize, QTime, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QCursor, QGuiApplication, QIcon, QImage, QPainter, QPen, QPixmap
+from PySide6.QtCore import QEvent, QPoint, QSize, QTime, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QCursor, QGuiApplication, QImage, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
     QCheckBox,
     QComboBox,
-    QDialog,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -23,13 +24,12 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QListWidget,
-    QListWidgetItem,
     QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSlider,
     QSpinBox,
     QStackedWidget,
     QTextEdit,
@@ -38,11 +38,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.identity import APP_NAME, APP_VERSION, LEGAL_NOTICE_FULL, LEGAL_NOTICE_SHORT, format_rei_response
+from core.identity import APP_NAME, APP_VERSION, LEGAL_NOTICE_FULL, LEGAL_NOTICE_SHORT, rei_response
 from core.logger import ActivityLogger
 from core.models import ActionResponse, Emotion
 from core.tools import AppSettingsStore, NotesStore, ProfilesStore, ShortcutsStore, get_storage_dir
 from platform_layer.base import SystemBackend
+from platform_layer.windows import adjust_maximized_nccalcsize, enable_native_frameless_snap
 from ui.folder_shortcuts import CustomFolderShortcutsWidget
 from ui.hotkeys import HotkeyRecorderButton
 from ui.notes_widget import QuickNotesWidget
@@ -56,15 +57,19 @@ from ui.theme import (
     BG_PANEL,
     BG_SIDEBAR,
     BORDER_SUBTLE,
-    BTN_HOVER,
+    DEFAULT_THEME_NAME,
     EMOTION_COLORS,
     PRIMARY_FG,
+    REI_DARK_PALETTE,
     TEXT_MUTED,
     TEXT_PRIMARY,
-    THEME_NAMES,
+    THEME_COLOR_FIELDS,
     button_qss,
     format_feedback_html,
     make_button,
+    normalize_hex_color,
+    resolve_active_palette,
+    themed_chevron_url,
 )
 
 
@@ -186,9 +191,11 @@ class MainControlPanel(QWidget):
         self.resize(max(self.minimumWidth(), default_2col_w), 740)
         self._reflow_bento_pages()
         self._resize_cursor_active = False
-        app = QApplication.instance()
-        if app is not None:
-            app.installEventFilter(self)
+        self._native_snap_ready = False
+        if sys.platform != "win32":
+            app = QApplication.instance()
+            if app is not None:
+                app.installEventFilter(self)
 
     def _toggle_maximize(self) -> None:
         if self.isMaximized():
@@ -260,10 +267,74 @@ class MainControlPanel(QWidget):
 
     def showEvent(self, event) -> None:  # type: ignore[override]
         super().showEvent(event)
+        if sys.platform == "win32" and not self._native_snap_ready:
+            self._native_snap_ready = True
+            enable_native_frameless_snap(int(self.winId()))
         self._sync_perf_timer()
         self._reflow_bento_pages()
         if self._pages.currentWidget() is self._system_page:
             self._refresh_system_live_state()
+
+    def changeEvent(self, event) -> None:  # type: ignore[override]
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange:
+            self._title_bar.set_maximized_state(self.isMaximized())
+
+    def nativeEvent(self, eventType, message):  # type: ignore[override]
+        if sys.platform == "win32" and eventType == b"windows_generic_MSG" and message is not None:
+            msg = wintypes.MSG.from_address(int(message))
+            if msg.message == 0x0083:  # WM_NCCALCSIZE
+                if msg.wParam:
+                    adjust_maximized_nccalcsize(int(msg.hWnd), int(msg.lParam))
+                return True, 0
+            if msg.message == 0x0084:  # WM_NCHITTEST
+                dpr = self.devicePixelRatioF() or 1.0
+                sx = int(msg.lParam & 0xFFFF)
+                sy = int((msg.lParam >> 16) & 0xFFFF)
+                if sx >= 0x8000:
+                    sx -= 0x10000
+                if sy >= 0x8000:
+                    sy -= 0x10000
+                local = self.mapFromGlobal(QPoint(int(round(sx / dpr)), int(round(sy / dpr))))
+                w, h = self.width(), self.height()
+                b = 7
+                if not self.isMaximized():
+                    left = local.x() < b
+                    right = local.x() >= w - b
+                    top = local.y() < b
+                    bottom = local.y() >= h - b
+                    if top and left:
+                        return True, 13  # HTTOPLEFT
+                    if top and right:
+                        return True, 14  # HTTOPRIGHT
+                    if bottom and left:
+                        return True, 16  # HTBOTTOMLEFT
+                    if bottom and right:
+                        return True, 17  # HTBOTTOMRIGHT
+                    if left:
+                        return True, 10  # HTLEFT
+                    if right:
+                        return True, 11  # HTRIGHT
+                    if top:
+                        return True, 12  # HTTOP
+                    if bottom:
+                        return True, 15  # HTBOTTOM
+                tb = self._title_bar
+                if tb.geometry().contains(local):
+                    tb_pos = tb.mapFrom(self, local)
+                    if tb._max_btn.geometry().contains(tb_pos):
+                        return True, 9  # HTMAXBUTTON (enables Win11 Snap Layouts)
+                    child = tb.childAt(tb_pos)
+                    if isinstance(child, QPushButton):
+                        return True, 1  # HTCLIENT
+                    return True, 2  # HTCAPTION
+                return True, 1  # HTCLIENT
+            if msg.message == 0x00A1 and msg.wParam == 9:  # WM_NCLBUTTONDOWN on HTMAXBUTTON
+                return True, 0
+            if msg.message == 0x00A2 and msg.wParam == 9:  # WM_NCLBUTTONUP on HTMAXBUTTON
+                self._toggle_maximize()
+                return True, 0
+        return super().nativeEvent(eventType, message)
 
     def hideEvent(self, event) -> None:  # type: ignore[override]
         self._perf_page.set_monitoring_active(False)
@@ -336,12 +407,7 @@ class MainControlPanel(QWidget):
         self._rei_body.setText(
             format_feedback_html(f"[WORKING] Running '{action_id}' in background...", Emotion.WORKING)
         )
-        self._confirm_box.hide()
-        self._note_timing_box.hide()
-        self._profile_form_box.hide()
-        self._port_query_box.hide()
-        self._disk_scan_box.hide()
-        self._crop_box.hide()
+        self._hide_rei_forms()
 
     def show_busy_warning(self, response: ActionResponse) -> None:
         base = format_feedback_html(
@@ -361,13 +427,7 @@ class MainControlPanel(QWidget):
 
     def show_response(self, response: ActionResponse) -> None:
         self._is_busy = False
-        self._confirm_box.hide()
-        self._note_timing_box.hide()
-        self._profile_form_box.hide()
-        self._disk_scan_box.hide()
-        self._crop_box.hide()
-        if response.action_id != "port_check":
-            self._port_query_box.hide()
+        self._hide_rei_forms(keep=self._port_query_box if response.action_id == "port_check" else None)
         if response.action_id not in ("clipboard_show", "ram_consumers", "port_check", "disk_scan", "file_delete"):
             self._cb_list_host.hide()
         self._pending_confirm_id = ""
@@ -417,12 +477,11 @@ class MainControlPanel(QWidget):
         self._set_emotion_badge(Emotion.WARNING)
         self._rei_title.setText(f"Are you sure? — {response.title}")
         self._rei_body.setText(format_feedback_html(response.body, Emotion.WARNING))
+        self._hide_rei_forms(keep=self._confirm_box)
         self._confirm_box.show()
-        self._note_timing_box.hide()
-        self._profile_form_box.hide()
-        self._port_query_box.hide()
-        self._disk_scan_box.hide()
-        self._crop_box.hide()
+        self._confirm_enter_sc.setEnabled(True)
+        self._confirm_num_enter_sc.setEnabled(True)
+        self._confirm_yes_btn.setFocus()
 
     # --- Top Bar Navigation ---
 
@@ -524,6 +583,7 @@ class MainControlPanel(QWidget):
 
         self._notes_widget = QuickNotesWidget(
             self._notes,
+            settings=self._settings,
             overlay_enabled=self._settings.get_overlay_enabled(),
             parent=left_card,
         )
@@ -533,6 +593,7 @@ class MainControlPanel(QWidget):
         self._notes_widget.edit_overlay_pos_requested.connect(self._on_edit_overlay_pos)
         self._notes_widget.clipboard_inspect_requested.connect(self._on_list_clipboard)
         self._notes_widget.set_timing_requested.connect(self._open_note_timing_form)
+        self._notes_widget.notes_color_pick_requested.connect(self._open_notes_color_picker)
         left_lay.addWidget(self._notes_widget, 1)
 
         # Top-right card: Power Timer (Shutdown / Sleep)
@@ -696,24 +757,60 @@ class MainControlPanel(QWidget):
         scale_row.addStretch(1)
         d_lay.addLayout(scale_row)
 
+        theme_sep = QFrame(display_box)
+        theme_sep.setFrameShape(QFrame.Shape.HLine)
+        theme_sep.setStyleSheet(f"color: {BORDER_SUBTLE}; background-color: {BORDER_SUBTLE}; max-height: 1px;")
+        d_lay.addWidget(theme_sep)
+
+        theme_hdr = QLabel("Theme", display_box)
+        theme_hdr.setStyleSheet(f"color: {ACCENT_ORANGE}; font-size: 12px; font-weight: 700;")
+        d_lay.addWidget(theme_hdr)
+
         theme_row = QHBoxLayout()
         theme_row.setSpacing(8)
-        theme_row.addWidget(QLabel("Theme:", display_box))
+        theme_row.addWidget(QLabel("Preset:", display_box))
         self._theme_combo = QComboBox(display_box)
-        for tname in THEME_NAMES:
-            self._theme_combo.addItem(tname, tname)
+        self._theme_combo.currentIndexChanged.connect(self._on_theme_combo_changed)
+        self._theme_delete_btn = self._make_btn("Delete", self._delete_selected_theme)
         theme_restart_tag = QLabel("(Restart needed)", display_box)
         theme_restart_tag.setStyleSheet(
             f"color: {EMOTION_COLORS[Emotion.WARNING]}; font-size: 11px; font-weight: 600;"
         )
         theme_row.addWidget(self._theme_combo)
+        theme_row.addWidget(self._make_btn("Save Theme", self._open_save_theme_form, primary=True))
+        theme_row.addWidget(self._theme_delete_btn)
+        theme_row.addWidget(self._make_btn("Import...", self._import_theme))
+        theme_row.addWidget(self._make_btn("Export...", self._export_theme))
         theme_row.addWidget(theme_restart_tag)
         theme_row.addStretch(1)
         d_lay.addLayout(theme_row)
 
-        self._reset_app_settings_inputs()
+        ct_grid = QGridLayout()
+        ct_grid.setHorizontalSpacing(12)
+        ct_grid.setVerticalSpacing(6)
+        self._theme_color_inputs: dict[str, tuple[QPushButton, QLineEdit]] = {}
+        for idx, (key, label) in enumerate(THEME_COLOR_FIELDS):
+            row = idx // 2
+            col_base = (idx % 2) * 3
+            lbl = QLabel(f"{label}:", display_box)
+            swatch = QPushButton("", display_box)
+            swatch.setFixedSize(24, 24)
+            swatch.setCursor(Qt.CursorShape.PointingHandCursor)
+            swatch.setToolTip(f"Pick color for {label}")
+            edit = QLineEdit(display_box)
+            edit.setMaxLength(9)
+            edit.setFixedWidth(92)
+            swatch.clicked.connect(lambda _c=False, k=key: self._pick_theme_color(k))
+            edit.textChanged.connect(lambda _txt, k=key: self._sync_theme_swatch(k))
+            self._theme_color_inputs[key] = (swatch, edit)
+            ct_grid.addWidget(lbl, row, col_base)
+            ct_grid.addWidget(swatch, row, col_base + 1)
+            ct_grid.addWidget(edit, row, col_base + 2)
+        d_lay.addLayout(ct_grid)
 
         layout.addWidget(display_box)
+
+        self._reset_app_settings_inputs()
 
         behavior_box = QGroupBox("Startup && Overlay Behavior", page)
         b_lay = QVBoxLayout(behavior_box)
@@ -744,6 +841,9 @@ class MainControlPanel(QWidget):
         self._shortcuts_hotkey_btn.combo_recorded.connect(
             lambda combo: self.hotkey_updated.emit("shortcuts_overlay", combo)
         )
+        self._shortcuts_hotkey_btn.recording_started.connect(
+            lambda: self.hotkey_updated.emit("shortcuts_overlay", "")
+        )
         hk_clear_btn = self._make_btn("Clear", self._clear_shortcuts_hotkey)
         hk_row.addWidget(self._shortcuts_hotkey_btn)
         hk_row.addWidget(hk_clear_btn)
@@ -757,6 +857,7 @@ class MainControlPanel(QWidget):
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
+        btn_row.addWidget(self._make_btn("Shutdown App", lambda: self._emit_action("app_shutdown")))
         btn_row.addWidget(self._make_btn("Save", lambda: self._save_app_settings(restart=False)))
         btn_row.addWidget(
             self._make_btn("Save && Restart", lambda: self._save_app_settings(restart=True), primary=True)
@@ -780,38 +881,313 @@ class MainControlPanel(QWidget):
     def set_available_update(self, version: str | None) -> None:
         self._title_bar.set_update_available(version)
 
+    def _reload_theme_combo(self, select_name: str | None = None) -> None:
+        customs = self._settings.get_custom_themes()
+        target = select_name if select_name is not None else self._settings.get_theme()
+        self._theme_combo.blockSignals(True)
+        self._theme_combo.clear()
+        self._theme_combo.addItem(DEFAULT_THEME_NAME, DEFAULT_THEME_NAME)
+        for name in sorted(customs.keys(), key=str.lower):
+            self._theme_combo.addItem(name, name)
+        idx = self._theme_combo.findData(target)
+        if idx < 0:
+            idx = 0
+        self._theme_combo.setCurrentIndex(idx)
+        self._theme_combo.blockSignals(False)
+        self._update_theme_delete_state()
+
+    def _update_theme_delete_state(self) -> None:
+        current = str(self._theme_combo.currentData() or DEFAULT_THEME_NAME)
+        is_custom = current != DEFAULT_THEME_NAME and current in self._settings.get_custom_themes()
+        self._theme_delete_btn.setEnabled(is_custom)
+
+    def _sync_theme_swatch(self, key: str) -> None:
+        swatch, edit = self._theme_color_inputs[key]
+        norm = normalize_hex_color(edit.text()) or REI_DARK_PALETTE[key]
+        swatch.setStyleSheet(
+            f"background-color: {norm}; border: 1px solid {BORDER_SUBTLE}; border-radius: 4px;"
+        )
+
+    def _load_palette_into_inputs(self, palette: dict[str, str]) -> None:
+        for key, (_swatch, edit) in self._theme_color_inputs.items():
+            val = normalize_hex_color(palette.get(key, "")) or REI_DARK_PALETTE[key]
+            edit.blockSignals(True)
+            edit.setText(val)
+            edit.blockSignals(False)
+            self._sync_theme_swatch(key)
+
+    def _collect_theme_inputs(self) -> tuple[dict[str, str], str | None]:
+        palette: dict[str, str] = {}
+        for key, (_swatch, edit) in self._theme_color_inputs.items():
+            norm = normalize_hex_color(edit.text())
+            if norm is None:
+                return {}, key
+            palette[key] = norm
+        return palette, None
+
+    def _pick_theme_color(self, key: str) -> None:
+        _swatch, edit = self._theme_color_inputs[key]
+        cur = normalize_hex_color(edit.text()) or REI_DARK_PALETTE[key]
+        label = dict(THEME_COLOR_FIELDS).get(key, key)
+        self._cp_target_key = key
+        self._cp_title.setText(f"Pick Color: {label}")
+        self._hide_rei_forms(keep=self._color_picker_box)
+        self._set_color_picker_value(QColor(cur))
+        self._color_picker_box.show()
+
+    def _set_color_picker_value(self, color: QColor) -> None:
+        if not color.isValid():
+            return
+        self._cp_guard = True
+        for slider, spin, comp in (
+            (self._cp_r, self._cp_r_spin, color.red()),
+            (self._cp_g, self._cp_g_spin, color.green()),
+            (self._cp_b, self._cp_b_spin, color.blue()),
+        ):
+            slider.setValue(comp)
+            spin.setValue(comp)
+        hex_str = color.name().upper()
+        self._cp_hex.setText(hex_str)
+        self._cp_preview.setStyleSheet(
+            f"background-color: {hex_str}; border: 1px solid {BORDER_SUBTLE}; border-radius: 6px;"
+        )
+        self._cp_guard = False
+
+    def _on_cp_slider_changed(self) -> None:
+        if self._cp_guard:
+            return
+        c = QColor(self._cp_r.value(), self._cp_g.value(), self._cp_b.value())
+        self._set_color_picker_value(c)
+
+    def _on_cp_spin_changed(self) -> None:
+        if self._cp_guard:
+            return
+        c = QColor(self._cp_r_spin.value(), self._cp_g_spin.value(), self._cp_b_spin.value())
+        self._set_color_picker_value(c)
+
+    def _on_cp_hex_edited(self, text: str) -> None:
+        if self._cp_guard:
+            return
+        norm = normalize_hex_color(text)
+        if norm:
+            self._set_color_picker_value(QColor(norm))
+
+    def _open_notes_color_picker(self) -> None:
+        cur = normalize_hex_color(self._notes_widget.current_draft_color()) or "#F5F7FA"
+        self._cp_target_key = "__notes_color__"
+        self._cp_title.setText("Pick Color: Notes & Overlay")
+        self._hide_rei_forms(keep=self._color_picker_box)
+        self._set_color_picker_value(QColor(cur))
+        self._color_picker_box.show()
+
+    def _apply_color_picker(self) -> None:
+        key = self._cp_target_key
+        norm = normalize_hex_color(self._cp_hex.text())
+        if key == "__notes_color__" and norm:
+            self._notes_widget.apply_notes_color(norm)
+        elif key in self._theme_color_inputs and norm:
+            _swatch, edit = self._theme_color_inputs[key]
+            edit.setText(norm)
+        self._color_picker_box.hide()
+
+    def _on_theme_combo_changed(self) -> None:
+        selected = str(self._theme_combo.currentData() or DEFAULT_THEME_NAME)
+        customs = self._settings.get_custom_themes()
+        pal = dict(REI_DARK_PALETTE)
+        if selected in customs:
+            pal.update(customs[selected])
+        self._load_palette_into_inputs(pal)
+        self._update_theme_delete_state()
+
+    def _open_save_theme_form(self) -> None:
+        _palette, bad_key = self._collect_theme_inputs()
+        if bad_key is not None:
+            self._emit_local(
+                "theme_save",
+                Emotion.IDLE,
+                "Save Theme",
+                f"Invalid hex color for {bad_key}. Use #RRGGBB format.",
+            )
+            return
+        self._hide_rei_forms(keep=self._theme_name_box)
+        selected = str(self._theme_combo.currentData() or DEFAULT_THEME_NAME)
+        self._tn_edit.setText("" if selected == DEFAULT_THEME_NAME else selected)
+        self._theme_name_box.show()
+        self._set_rei_idle_prompt("Save Theme", "What would you like to name this theme?")
+        self._tn_edit.setFocus()
+        self._tn_edit.selectAll()
+
+    def _save_custom_theme(self) -> None:
+        name = self._tn_edit.text().strip()
+        if not name or name == DEFAULT_THEME_NAME:
+            self._emit_local(
+                "theme_save",
+                Emotion.IDLE,
+                "Custom Theme",
+                f"Enter a custom theme name (other than '{DEFAULT_THEME_NAME}').",
+            )
+            return
+        palette, bad_key = self._collect_theme_inputs()
+        if bad_key is not None:
+            self._emit_local(
+                "theme_save",
+                Emotion.IDLE,
+                "Custom Theme",
+                f"Invalid hex color for {bad_key}. Use #RRGGBB format.",
+            )
+            return
+        self._theme_name_box.hide()
+        self._settings.save_custom_theme(name, palette)
+        self._reload_theme_combo(select_name=name)
+        self._emit_local(
+            "theme_save",
+            Emotion.HAPPY,
+            "Custom Theme",
+            f"Saved theme '{name}'. Restart to apply all colors.",
+        )
+
+    def _delete_selected_theme(self) -> None:
+        selected = str(self._theme_combo.currentData() or DEFAULT_THEME_NAME)
+        if selected == DEFAULT_THEME_NAME:
+            return
+        if not self._settings.delete_custom_theme(selected):
+            return
+        remaining_theme = self._settings.get_theme()
+        self._reload_theme_combo(select_name=remaining_theme)
+        self._on_theme_combo_changed()
+        self._emit_local(
+            "theme_delete",
+            Emotion.HAPPY,
+            "Custom Theme",
+            f"Deleted theme '{selected}'. Active theme is now '{remaining_theme}'.",
+        )
+
+    def _export_theme(self) -> None:
+        palette, bad_key = self._collect_theme_inputs()
+        if bad_key is not None:
+            self._emit_local(
+                "theme_export",
+                Emotion.IDLE,
+                "Export Theme",
+                f"Invalid hex color for {bad_key}. Use #RRGGBB format.",
+            )
+            return
+        name = str(self._theme_combo.currentData() or DEFAULT_THEME_NAME)
+        safe_stem = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in name).strip("_") or "theme"
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Theme",
+            f"{safe_stem}.json",
+            "Reistant Theme (*.json)",
+        )
+        if not path:
+            return
+        try:
+            payload = {"name": name, "colors": palette}
+            Path(path).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            self._emit_local("theme_export", Emotion.HAPPY, "Export Theme", f"Exported theme to '{path}'.")
+        except OSError as exc:
+            self._emit_local("theme_export", Emotion.WARNING, "Export Theme", f"Export failed: {exc}")
+
+    def _import_theme(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import Theme",
+            "",
+            "Reistant Theme (*.json);;All Files (*)",
+        )
+        if not path:
+            return
+        try:
+            raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            self._emit_local("theme_import", Emotion.WARNING, "Import Theme", f"Invalid theme file: {exc}")
+            return
+
+        if not isinstance(raw, dict):
+            self._emit_local("theme_import", Emotion.IDLE, "Import Theme", "Theme JSON must be an object.")
+            return
+
+        colors_raw = raw.get("colors", raw)
+        if not isinstance(colors_raw, dict):
+            self._emit_local("theme_import", Emotion.IDLE, "Import Theme", "Missing 'colors' mapping in file.")
+            return
+
+        palette = dict(REI_DARK_PALETTE)
+        matched = 0
+        for key in REI_DARK_PALETTE:
+            norm = normalize_hex_color(str(colors_raw.get(key, "")))
+            if norm:
+                palette[key] = norm
+                matched += 1
+        if matched == 0:
+            self._emit_local("theme_import", Emotion.IDLE, "Import Theme", "No valid theme color keys found.")
+            return
+
+        name = str(raw.get("name", "")).strip() or Path(path).stem
+        if name == DEFAULT_THEME_NAME:
+            name = f"{Path(path).stem} (Imported)"
+        self._settings.save_custom_theme(name, palette)
+        self._reload_theme_combo(select_name=name)
+        self._on_theme_combo_changed()
+        self._emit_local(
+            "theme_import",
+            Emotion.HAPPY,
+            "Import Theme",
+            f"Imported theme '{name}'. Restart to apply all colors.",
+        )
+
     def _has_unsaved_app_settings(self) -> bool:
         selected_scale = float(self._scale_combo.currentData() or 1.0)
-        selected_theme = str(self._theme_combo.currentData() or "Rei Dark")
+        selected_theme = str(self._theme_combo.currentData() or DEFAULT_THEME_NAME)
+        palette, bad_key = self._collect_theme_inputs()
+        saved_palette = resolve_active_palette(self._settings)
+        colors_changed = bad_key is None and palette != saved_palette
         return (
             abs(selected_scale - self._settings.get_gui_scale()) > 1e-3
             or selected_theme != self._settings.get_theme()
+            or colors_changed
         )
 
     def _reset_app_settings_inputs(self) -> None:
         saved = self._settings.get_gui_scale()
-        idx = self._scale_combo.findData(saved)
+        idx = next(
+            (i for i in range(self._scale_combo.count()) if abs(float(self._scale_combo.itemData(i)) - saved) < 1e-3),
+            -1,
+        )
         if idx < 0:
-            self._scale_combo.addItem(f"{int(saved * 100)}%", saved)
-            idx = self._scale_combo.findData(saved)
+            self._scale_combo.addItem(f"{int(round(saved * 100))}%", round(saved, 2))
+            idx = self._scale_combo.count() - 1
         if idx >= 0:
             self._scale_combo.setCurrentIndex(idx)
 
-        saved_theme = self._settings.get_theme()
-        t_idx = self._theme_combo.findData(saved_theme)
-        if t_idx >= 0:
-            self._theme_combo.setCurrentIndex(t_idx)
+        self._reload_theme_combo()
+        self._load_palette_into_inputs(resolve_active_palette(self._settings))
 
     def _save_app_settings(self, *, restart: bool) -> None:
         scale = float(self._scale_combo.currentData() or 1.0)
-        theme = str(self._theme_combo.currentData() or "Rei Dark")
+        theme = str(self._theme_combo.currentData() or DEFAULT_THEME_NAME)
+        palette, bad_key = self._collect_theme_inputs()
+        if bad_key is not None:
+            self._emit_local(
+                "app_settings_save",
+                Emotion.IDLE,
+                "App Settings",
+                f"Invalid hex color for {bad_key}. Use #RRGGBB format.",
+            )
+            return
+
         scale_changed = abs(scale - self._settings.get_gui_scale()) > 1e-3
         theme_changed = theme != self._settings.get_theme()
+        saved_palette = resolve_active_palette(self._settings)
+        colors_changed = palette != saved_palette
 
         if scale_changed:
             self._settings.set_gui_scale(scale)
         if theme_changed:
             self._settings.set_theme(theme)
+        if colors_changed or theme_changed:
+            self._settings.set_theme_overrides(palette if palette != REI_DARK_PALETTE else None)
 
         if restart:
             self.restart_requested.emit()
@@ -820,7 +1196,7 @@ class MainControlPanel(QWidget):
         changed_parts: list[str] = []
         if scale_changed:
             changed_parts.append(f"GUI Scale ({int(scale * 100)}%)")
-        if theme_changed:
+        if theme_changed or colors_changed:
             changed_parts.append(f"Theme ({theme})")
 
         if not changed_parts:
@@ -850,17 +1226,10 @@ class MainControlPanel(QWidget):
         def _op() -> ActionResponse:
             res = self._backend.set_startup_enabled(checked, cmd)
             if not res.ok:
-                return format_rei_response(
-                    "startup_toggle",
-                    Emotion.WARNING,
-                    "Windows Startup",
+                return rei_response("startup_toggle", "Windows Startup",
                     f"Could not update startup entry: {res.stderr}",
-                    success=False,
-                )
-            return format_rei_response(
-                "startup_toggle",
-                Emotion.HAPPY,
-                "Windows Startup",
+                    success=False, warning=True)
+            return rei_response("startup_toggle", "Windows Startup",
                 "Enabled launch on Windows startup." if checked else "Disabled launch on Windows startup.",
             )
 
@@ -870,10 +1239,7 @@ class MainControlPanel(QWidget):
         self._settings.set_minimize_on_close(checked)
         self._dispatch_local(
             "minimize_on_close_toggle",
-            lambda: format_rei_response(
-                "minimize_on_close_toggle",
-                Emotion.HAPPY,
-                "App Settings",
+            lambda: rei_response("minimize_on_close_toggle", "App Settings",
                 "Closing the window will keep the app running in system tray."
                 if checked
                 else "Closing the window will exit the application completely.",
@@ -1028,23 +1394,24 @@ class MainControlPanel(QWidget):
         c_btns.setSpacing(8)
         c_btns.addStretch(1)
         c_btns.addWidget(self._make_btn("Cancel", self._on_confirm_no))
-        c_btns.addWidget(self._make_btn("Confirm", self._on_confirm_yes, primary=True))
+        self._confirm_yes_btn = self._make_btn("Confirm", self._on_confirm_yes, primary=True)
+        c_btns.addWidget(self._confirm_yes_btn)
         c_layout.addWidget(c_lbl)
         c_layout.addLayout(c_btns)
         self._confirm_box.hide()
         layout.addWidget(self._confirm_box)
+        self._confirm_enter_sc = QShortcut(QKeySequence(Qt.Key.Key_Return), self, self._on_confirm_yes)
+        self._confirm_num_enter_sc = QShortcut(QKeySequence(Qt.Key.Key_Enter), self, self._on_confirm_yes)
+        self._confirm_enter_sc.setEnabled(False)
+        self._confirm_num_enter_sc.setEnabled(False)
+        self._rei_form_boxes: list[QWidget] = [self._confirm_box]
 
         # Inline Folder Shortcut form (right above the chat input)
         self._editing_shortcut_old_name = ""
-        self._shortcut_form_box = QFrame(panel)
-        self._shortcut_form_box.setObjectName("ShortcutFormBox")
-        sf_lay = QVBoxLayout(self._shortcut_form_box)
-        sf_lay.setContentsMargins(10, 10, 10, 10)
-        sf_lay.setSpacing(6)
-
-        self._sf_title = QLabel("Add Folder Shortcut", self._shortcut_form_box)
-        self._sf_title.setStyleSheet(f"color: {ACCENT_ORANGE}; font-size: 12px; font-weight: 700;")
-        sf_lay.addWidget(self._sf_title)
+        self._last_crop_source: tuple[str, QImage] | None = None
+        self._shortcut_form_box, sf_lay, self._sf_title = self._make_rei_form_box(
+            panel, layout, "Add Folder Shortcut"
+        )
 
         sf_path_row = QHBoxLayout()
         sf_path_row.setSpacing(6)
@@ -1075,65 +1442,106 @@ class MainControlPanel(QWidget):
         sf_btns.addWidget(self._make_btn("Save", self._save_shortcut_form, primary=True))
         sf_lay.addLayout(sf_btns)
 
-        self._shortcut_form_box.hide()
-        layout.addWidget(self._shortcut_form_box)
-
         # Inline Note Timing form (in Rei's standard panel spot)
-        self._note_timing_box = QFrame(panel)
-        self._note_timing_box.setObjectName("ShortcutFormBox")
-        nt_lay = QVBoxLayout(self._note_timing_box)
-        nt_lay.setContentsMargins(10, 10, 10, 10)
-        nt_lay.setSpacing(6)
-
-        nt_title = QLabel("Set Note Timing", self._note_timing_box)
-        nt_title.setStyleSheet(f"color: {ACCENT_ORANGE}; font-size: 12px; font-weight: 700;")
-        nt_lay.addWidget(nt_title)
+        self._note_timing_box, nt_lay, _nt_title = self._make_rei_form_box(
+            panel, layout, "Set Note Timing"
+        )
 
         nt_row = QHBoxLayout()
         nt_row.setSpacing(6)
         self._nt_mode = QComboBox(self._note_timing_box)
-        self._nt_mode.addItem("In X min", "minutes")
-        self._nt_mode.addItem("At HH:mm", "clock")
+        self._nt_mode.addItem("In", "in")
+        self._nt_mode.addItem("At", "at")
         self._nt_mode.currentIndexChanged.connect(self._on_nt_mode_changed)
 
-        self._nt_minutes = QSpinBox(self._note_timing_box)
-        self._nt_minutes.setRange(1, 1440)
-        self._nt_minutes.setValue(30)
-        self._nt_minutes.setSuffix(" min")
-        self._nt_minutes.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self._nt_amount = QSpinBox(self._note_timing_box)
+        self._nt_amount.setRange(1, 999999)
+        self._nt_amount.setValue(30)
+        self._nt_amount.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
 
-        self._nt_clock = QTimeEdit(self._note_timing_box)
-        self._nt_clock.setDisplayFormat("HH:mm")
-        self._nt_clock.setTime(QTime.currentTime().addSecs(1800))
-        self._nt_clock.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-        self._nt_clock.hide()
+        self._nt_unit = QComboBox(self._note_timing_box)
+        for u_val, u_lbl in (("sec", "sec"), ("min", "min"), ("hour", "hour"), ("day", "day")):
+            self._nt_unit.addItem(u_lbl, u_val)
+        self._nt_unit.setCurrentIndex(1)
+
+        self._nt_date = QComboBox(self._note_timing_box)
+        self._nt_date.setEditable(True)
+        self._nt_date.setToolTip("Target date (YYYY-MM-DD)")
+        self._nt_date.hide()
+
+        self._nt_time = QComboBox(self._note_timing_box)
+        self._nt_time.setEditable(True)
+        self._nt_time.setToolTip("Target time (HH:mm)")
+        for h in range(24):
+            for m in (0, 30):
+                self._nt_time.addItem(f"{h:02d}:{m:02d}")
+        self._nt_time.hide()
 
         nt_row.addWidget(self._nt_mode)
-        nt_row.addWidget(self._nt_minutes, 1)
-        nt_row.addWidget(self._nt_clock, 1)
+        nt_row.addWidget(self._nt_amount, 1)
+        nt_row.addWidget(self._nt_unit)
+        nt_row.addWidget(self._nt_date, 1)
+        nt_row.addWidget(self._nt_time, 1)
         nt_lay.addLayout(nt_row)
 
         nt_btns = QHBoxLayout()
         nt_btns.setSpacing(6)
+        self._nt_repeat = QCheckBox("Repeat", self._note_timing_box)
+        nt_btns.addWidget(self._nt_repeat)
         nt_btns.addStretch(1)
         nt_btns.addWidget(self._make_btn("Cancel", self._note_timing_box.hide))
         nt_btns.addWidget(self._make_btn("Apply", self._apply_note_timing_form, primary=True))
         nt_lay.addLayout(nt_btns)
 
-        self._note_timing_box.hide()
-        layout.addWidget(self._note_timing_box)
+        # Inline Theme Color Picker (in Rei's standard panel spot)
+        self._cp_target_key = ""
+        self._cp_guard = False
+        self._color_picker_box, cp_lay, self._cp_title = self._make_rei_form_box(
+            panel, layout, "Pick Color"
+        )
+        cp_top = QHBoxLayout()
+        cp_top.setSpacing(8)
+        self._cp_preview = QLabel("", self._color_picker_box)
+        self._cp_preview.setFixedSize(44, 24)
+        self._cp_hex = QLineEdit(self._color_picker_box)
+        self._cp_hex.setMaxLength(9)
+        self._cp_hex.setPlaceholderText("#RRGGBB")
+        self._cp_hex.textEdited.connect(self._on_cp_hex_edited)
+        cp_top.addWidget(self._cp_preview)
+        cp_top.addWidget(self._cp_hex, 1)
+        cp_lay.addLayout(cp_top)
+
+        self._cp_r, self._cp_r_spin = self._make_cp_slider(cp_lay, "R")
+        self._cp_g, self._cp_g_spin = self._make_cp_slider(cp_lay, "G")
+        self._cp_b, self._cp_b_spin = self._make_cp_slider(cp_lay, "B")
+
+        cp_btns = QHBoxLayout()
+        cp_btns.setSpacing(6)
+        cp_btns.addStretch(1)
+        cp_btns.addWidget(self._make_btn("Cancel", self._color_picker_box.hide))
+        cp_btns.addWidget(self._make_btn("Apply Color", self._apply_color_picker, primary=True))
+        cp_lay.addLayout(cp_btns)
+
+        # Inline Theme Name prompt (in Rei's standard panel spot)
+        self._theme_name_box, tn_lay, _tn_title = self._make_rei_form_box(
+            panel, layout, "Save Custom Theme"
+        )
+        self._tn_edit = QLineEdit(self._theme_name_box)
+        self._tn_edit.setPlaceholderText("Theme name...")
+        self._tn_edit.returnPressed.connect(self._save_custom_theme)
+        tn_lay.addWidget(self._tn_edit)
+        tn_btns = QHBoxLayout()
+        tn_btns.setSpacing(6)
+        tn_btns.addStretch(1)
+        tn_btns.addWidget(self._make_btn("Cancel", self._theme_name_box.hide))
+        tn_btns.addWidget(self._make_btn("Save", self._save_custom_theme, primary=True))
+        tn_lay.addLayout(tn_btns)
 
         # Inline Custom Profile form (in Rei's standard panel spot)
         self._editing_profile_old_name = ""
-        self._profile_form_box = QFrame(panel)
-        self._profile_form_box.setObjectName("ShortcutFormBox")
-        pf_lay = QVBoxLayout(self._profile_form_box)
-        pf_lay.setContentsMargins(10, 10, 10, 10)
-        pf_lay.setSpacing(6)
-
-        self._pf_title = QLabel("New Quick Mode", self._profile_form_box)
-        self._pf_title.setStyleSheet(f"color: {ACCENT_ORANGE}; font-size: 12px; font-weight: 700;")
-        pf_lay.addWidget(self._pf_title)
+        self._profile_form_box, pf_lay, self._pf_title = self._make_rei_form_box(
+            panel, layout, "New Quick Mode"
+        )
 
         self._pf_name = QLineEdit(self._profile_form_box)
         self._pf_name.setPlaceholderText("Mode name (e.g., Stream, Dev)...")
@@ -1173,19 +1581,10 @@ class MainControlPanel(QWidget):
         pf_btns.addWidget(self._make_btn("Save", self._save_profile_form, primary=True))
         pf_lay.addLayout(pf_btns)
 
-        self._profile_form_box.hide()
-        layout.addWidget(self._profile_form_box)
-
         # Inline Port Inspector form (in Rei's standard panel spot)
-        self._port_query_box = QFrame(panel)
-        self._port_query_box.setObjectName("ShortcutFormBox")
-        pq_lay = QVBoxLayout(self._port_query_box)
-        pq_lay.setContentsMargins(10, 10, 10, 10)
-        pq_lay.setSpacing(6)
-
-        pq_title = QLabel("Port Inspector", self._port_query_box)
-        pq_title.setStyleSheet(f"color: {ACCENT_ORANGE}; font-size: 12px; font-weight: 700;")
-        pq_lay.addWidget(pq_title)
+        self._port_query_box, pq_lay, _pq_title = self._make_rei_form_box(
+            panel, layout, "Port Inspector"
+        )
 
         pq_row = QHBoxLayout()
         pq_row.setSpacing(6)
@@ -1199,19 +1598,10 @@ class MainControlPanel(QWidget):
         pq_row.addWidget(self._make_btn("Find", self._run_port_check, primary=True))
         pq_lay.addLayout(pq_row)
 
-        self._port_query_box.hide()
-        layout.addWidget(self._port_query_box)
-
         # Inline Disk Scan scope picker (in Rei's standard panel spot)
-        self._disk_scan_box = QFrame(panel)
-        self._disk_scan_box.setObjectName("ShortcutFormBox")
-        ds_lay = QVBoxLayout(self._disk_scan_box)
-        ds_lay.setContentsMargins(10, 10, 10, 10)
-        ds_lay.setSpacing(6)
-
-        ds_title = QLabel("Large File Finder", self._disk_scan_box)
-        ds_title.setStyleSheet(f"color: {ACCENT_ORANGE}; font-size: 12px; font-weight: 700;")
-        ds_lay.addWidget(ds_title)
+        self._disk_scan_box, ds_lay, _ds_title = self._make_rei_form_box(
+            panel, layout, "Large File Finder"
+        )
 
         self._ds_scope = QComboBox(self._disk_scan_box)
         ds_lay.addWidget(self._ds_scope)
@@ -1224,20 +1614,11 @@ class MainControlPanel(QWidget):
         ds_btns.addWidget(self._make_btn("Scan", self._run_disk_scan, primary=True))
         ds_lay.addLayout(ds_btns)
 
-        self._disk_scan_box.hide()
-        layout.addWidget(self._disk_scan_box)
-
         # Inline 1:1 Icon Cropper (in Rei's standard panel spot)
-        self._crop_box = QFrame(panel)
-        self._crop_box.setObjectName("ShortcutFormBox")
+        self._crop_box, cr_lay, _cr_title = self._make_rei_form_box(
+            panel, layout, "Crop Square Icon (Scroll: Zoom, Drag: Move/Pan)"
+        )
         self._crop_box.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
-        cr_lay = QVBoxLayout(self._crop_box)
-        cr_lay.setContentsMargins(10, 10, 10, 10)
-        cr_lay.setSpacing(6)
-
-        cr_title = QLabel("Crop Square Icon (Drag / Resize Corner)", self._crop_box)
-        cr_title.setStyleSheet(f"color: {ACCENT_ORANGE}; font-size: 12px; font-weight: 700;")
-        cr_lay.addWidget(cr_title)
 
         self._crop_widget = SquareCropWidget(self._crop_box)
         cr_lay.addWidget(self._crop_widget, 0, Qt.AlignmentFlag.AlignCenter)
@@ -1248,9 +1629,6 @@ class MainControlPanel(QWidget):
         cr_btns.addWidget(self._make_btn("Cancel", self._cancel_icon_crop))
         cr_btns.addWidget(self._make_btn("Use Crop", self._apply_icon_crop, primary=True))
         cr_lay.addLayout(cr_btns)
-
-        self._crop_box.hide()
-        layout.addWidget(self._crop_box)
 
         # Phase 2 chat placeholder bubble
         chat_box = QFrame(panel)
@@ -1286,12 +1664,56 @@ class MainControlPanel(QWidget):
         self._emotion_badge.setText(f"[{emotion.value.upper()}]")
         self._emotion_badge.setStyleSheet(f"color: {color}; font-size: 20px; font-weight: 700;")
 
+    def _make_cp_slider(self, parent_layout: QVBoxLayout, channel: str) -> tuple[QSlider, QSpinBox]:
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        lbl = QLabel(channel, self._color_picker_box)
+        lbl.setFixedWidth(14)
+        slider = QSlider(Qt.Orientation.Horizontal, self._color_picker_box)
+        slider.setRange(0, 255)
+        spin = QSpinBox(self._color_picker_box)
+        spin.setRange(0, 255)
+        spin.setFixedWidth(52)
+        spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        slider.valueChanged.connect(self._on_cp_slider_changed)
+        spin.valueChanged.connect(self._on_cp_spin_changed)
+        row.addWidget(lbl)
+        row.addWidget(slider, 1)
+        row.addWidget(spin)
+        parent_layout.addLayout(row)
+        return slider, spin
+
+    def _make_rei_form_box(
+        self, panel: QWidget, parent_layout: QVBoxLayout, title: str
+    ) -> tuple[QFrame, QVBoxLayout, QLabel]:
+        box = QFrame(panel)
+        box.setObjectName("ShortcutFormBox")
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(6)
+        title_lbl = QLabel(title, box)
+        title_lbl.setStyleSheet(f"color: {ACCENT_ORANGE}; font-size: 12px; font-weight: 700;")
+        lay.addWidget(title_lbl)
+        box.hide()
+        parent_layout.addWidget(box)
+        self._rei_form_boxes.append(box)
+        return box, lay, title_lbl
+
+    def _hide_rei_forms(self, keep: QWidget | None = None) -> None:
+        if keep is not self._confirm_box and hasattr(self, "_confirm_enter_sc"):
+            self._confirm_enter_sc.setEnabled(False)
+            self._confirm_num_enter_sc.setEnabled(False)
+        for box in self._rei_form_boxes:
+            if box is not keep:
+                box.hide()
+
+    def _set_rei_idle_prompt(self, title: str, message: str) -> None:
+        self._set_emotion_badge(Emotion.IDLE)
+        self._rei_title.setText(title)
+        self._rei_body.setText(format_feedback_html(message, Emotion.IDLE))
+
     def _open_shortcut_form(self, entry: dict[str, str] | None) -> None:
-        self._note_timing_box.hide()
-        self._profile_form_box.hide()
-        self._port_query_box.hide()
-        self._disk_scan_box.hide()
-        self._crop_box.hide()
+        self._hide_rei_forms(keep=self._shortcut_form_box)
         if entry:
             self._editing_shortcut_old_name = entry.get("name", "")
             self._sf_title.setText("Edit Folder Shortcut")
@@ -1344,6 +1766,7 @@ class MainControlPanel(QWidget):
         if img.isNull():
             self._sf_icon.setText(path)
             return
+        self._last_crop_source = (path, img)
         self._open_crop_for_image(img)
 
     def _crop_existing_shortcut_icon(self) -> None:
@@ -1351,14 +1774,14 @@ class MainControlPanel(QWidget):
         if not path:
             self._browse_shortcut_icon()
             return
+        if self._last_crop_source is not None and self._last_crop_source[0] == path:
+            self._open_crop_for_image(self._last_crop_source[1])
+            return
         img = QImage(path)
         if img.isNull():
             self._dispatch_local(
                 "shortcut_crop",
-                lambda: format_rei_response(
-                    "shortcut_crop",
-                    Emotion.IDLE,
-                    "Crop Icon",
+                lambda: rei_response("shortcut_crop", "Crop Icon",
                     "Current icon path is not a raster image. Use Icon... to pick an image.",
                     success=False,
                 ),
@@ -1376,6 +1799,8 @@ class MainControlPanel(QWidget):
         icons_dir.mkdir(parents=True, exist_ok=True)
         out_path = icons_dir / f"{uuid.uuid4().hex[:10]}.png"
         cropped.save(str(out_path), "PNG")
+        if self._last_crop_source is not None:
+            self._last_crop_source = (str(out_path), self._last_crop_source[1])
         self._sf_icon.setText(str(out_path))
         self._crop_box.hide()
         self._shortcut_form_box.show()
@@ -1387,9 +1812,8 @@ class MainControlPanel(QWidget):
 
         def op() -> ActionResponse:
             if not name or not target:
-                return format_rei_response(
-                    "shortcut_add", Emotion.IDLE, "Folder Shortcut", "Name and folder path are required."
-                )
+                return rei_response("shortcut_add", "Folder Shortcut", "Name and folder path are required."
+                , emotion=Emotion.IDLE)
             old = self._editing_shortcut_old_name
             if old and old.lower() != name.lower():
                 self._shortcuts.remove_shortcut(old)
@@ -1397,8 +1821,7 @@ class MainControlPanel(QWidget):
             self._shortcut_form_box.hide()
             self._folder_shortcuts.refresh_tiles()
             verb = "Updated" if old else "Saved"
-            return format_rei_response(
-                "shortcut_save", Emotion.HAPPY, "Folder Shortcut", f"{verb} folder shortcut '{name}'."
+            return rei_response("shortcut_save", "Folder Shortcut", f"{verb} folder shortcut '{name}'."
             )
 
         self._dispatch_local("shortcut_save", op)
@@ -1406,6 +1829,8 @@ class MainControlPanel(QWidget):
     def _on_confirm_yes(self) -> None:
         aid = self._pending_confirm_id
         self._confirm_box.hide()
+        self._confirm_enter_sc.setEnabled(False)
+        self._confirm_num_enter_sc.setEnabled(False)
         self._pending_confirm_id = ""
         if aid:
             self.confirm_accepted.emit(aid)
@@ -1413,6 +1838,8 @@ class MainControlPanel(QWidget):
     def _on_confirm_no(self) -> None:
         aid = self._pending_confirm_id
         self._confirm_box.hide()
+        self._confirm_enter_sc.setEnabled(False)
+        self._confirm_num_enter_sc.setEnabled(False)
         self._pending_confirm_id = ""
         if aid:
             self.confirm_rejected.emit(aid)
@@ -1429,10 +1856,7 @@ class MainControlPanel(QWidget):
             self.overlay_toggled.emit(False)
             self._dispatch_local(
                 "notes_overlay",
-                lambda: format_rei_response(
-                    "notes_overlay",
-                    Emotion.IDLE,
-                    "Notes Overlay",
+                lambda: rei_response("notes_overlay", "Notes Overlay",
                     "No notes have Overlay enabled. Turn on 'Overlay' on at least one note first.",
                     success=False,
                 ),
@@ -1440,50 +1864,82 @@ class MainControlPanel(QWidget):
             return
         self.overlay_toggled.emit(requested)
 
-    def _open_note_timing_form(self, mode: str, minutes: int, hhmm: str) -> None:
-        self._shortcut_form_box.hide()
-        self._confirm_box.hide()
-        self._profile_form_box.hide()
-        self._port_query_box.hide()
-        self._disk_scan_box.hide()
-        idx = self._nt_mode.findData("clock" if mode == "clock" else "minutes")
+    def _open_note_timing_form(self, spec: dict[str, Any]) -> None:
+        self._hide_rei_forms(keep=self._note_timing_box)
+        mode = str(spec.get("mode", "in"))
+        idx = self._nt_mode.findData("at" if mode == "at" else "in")
         if idx >= 0:
             self._nt_mode.setCurrentIndex(idx)
-        self._nt_minutes.setValue(max(1, min(1440, minutes)))
-        try:
-            hh, mm = (int(p) for p in hhmm.split(":", 1))
-            self._nt_clock.setTime(QTime(hh, mm))
-        except (ValueError, AttributeError):
-            self._nt_clock.setTime(QTime.currentTime().addSecs(1800))
+
+        self._nt_amount.setValue(max(1, min(999999, int(spec.get("amount", 30)))))
+        u_idx = self._nt_unit.findData(str(spec.get("unit", "min")))
+        if u_idx >= 0:
+            self._nt_unit.setCurrentIndex(u_idx)
+
+        self._nt_date.blockSignals(True)
+        self._nt_date.clear()
+        today = datetime.now().date()
+        for d_off in range(31):
+            d_str = (today + timedelta(days=d_off)).strftime("%Y-%m-%d")
+            self._nt_date.addItem(d_str, d_str)
+        target_date = str(spec.get("date", "")).strip() or today.strftime("%Y-%m-%d")
+        self._nt_date.setCurrentText(target_date)
+        self._nt_date.blockSignals(False)
+
+        target_time = str(spec.get("time", "")).strip() or "21:00"
+        self._nt_time.setCurrentText(target_time)
+        self._nt_repeat.setChecked(bool(spec.get("repeat", False)))
+
         self._on_nt_mode_changed()
         self._note_timing_box.show()
-        self._set_emotion_badge(Emotion.IDLE)
-        self._rei_title.setText("Note Timer")
-        self._rei_body.setText(
-            format_feedback_html(
-                "Select a countdown duration or target clock time below, then click Apply.",
-                Emotion.IDLE,
-            )
+        self._set_rei_idle_prompt(
+            "Note Timer",
+            "Choose 'In' (duration) or 'At' (date & time), toggle Repeat if needed, then click Apply.",
         )
 
     def _on_nt_mode_changed(self) -> None:
-        is_clock = self._nt_mode.currentData() == "clock"
-        self._nt_minutes.setVisible(not is_clock)
-        self._nt_clock.setVisible(is_clock)
+        is_at = self._nt_mode.currentData() == "at"
+        self._nt_amount.setVisible(not is_at)
+        self._nt_unit.setVisible(not is_at)
+        self._nt_date.setVisible(is_at)
+        self._nt_time.setVisible(is_at)
 
     def _apply_note_timing_form(self) -> None:
-        mode = str(self._nt_mode.currentData() or "minutes")
-        minutes = self._nt_minutes.value()
-        hhmm = self._nt_clock.time().toString("HH:mm")
-        self._notes_widget.set_timing_spec(mode, minutes, hhmm)
+        mode = str(self._nt_mode.currentData() or "in")
+        amount = self._nt_amount.value()
+        unit = str(self._nt_unit.currentData() or "min")
+        date_str = self._nt_date.currentText().strip()
+        time_str = self._nt_time.currentText().strip()
+        repeat = self._nt_repeat.isChecked()
+        if mode == "at":
+            try:
+                datetime.strptime(f"{date_str} {time_str}", "%Y-%m-%d %H:%M")
+            except ValueError:
+                self._dispatch_local(
+                    "note_timing_set",
+                    lambda: rei_response(
+                        "note_timing_set",
+                        "Note Timer",
+                        "Invalid date/time. Use YYYY-MM-DD and HH:mm.",
+                        success=False,
+                    ),
+                )
+                return
+        self._notes_widget.set_timing_spec(
+            mode,
+            amount=amount,
+            unit=unit,
+            date_str=date_str,
+            time_str=time_str,
+            repeat=repeat,
+        )
         self._note_timing_box.hide()
-        desc = f"At {hhmm}" if mode == "clock" else f"In {minutes} min"
+        desc = f"At {date_str} {time_str}" if mode == "at" else f"In {amount} {unit}"
+        if repeat:
+            desc += " (Repeat)"
         self._dispatch_local(
             "note_timing_set",
-            lambda d=desc: format_rei_response(
-                "note_timing_set",
-                Emotion.HAPPY,
-                "Note Timer",
+            lambda d=desc: rei_response("note_timing_set", "Note Timer",
                 f"Timing ready ({d}). Press Add or Enter to save the note with this timer.",
             ),
         )
@@ -1531,18 +1987,13 @@ class MainControlPanel(QWidget):
             def _op() -> ActionResponse:
                 self._profiles.delete_profile(prof["name"])
                 self._refresh_profile_buttons()
-                return format_rei_response(
-                    "profile_delete", Emotion.IDLE, "Quick Mode", f"Removed mode '{prof['name']}'."
-                )
+                return rei_response("profile_delete", "Quick Mode", f"Removed mode '{prof['name']}'."
+                , emotion=Emotion.IDLE)
 
             self._dispatch_local("profile_delete", _op)
 
     def _open_profile_form(self, prof: dict[str, Any] | None) -> None:
-        self._shortcut_form_box.hide()
-        self._confirm_box.hide()
-        self._note_timing_box.hide()
-        self._port_query_box.hide()
-        self._disk_scan_box.hide()
+        self._hide_rei_forms(keep=self._profile_form_box)
         res_list, plans = self._backend.list_power_plans()
         active_plan = next((p for p in plans if p.active), None) if res_list.ok else None
 
@@ -1601,8 +2052,7 @@ class MainControlPanel(QWidget):
 
         def _op() -> ActionResponse:
             if not name:
-                return format_rei_response(
-                    "profile_save", Emotion.IDLE, "Quick Mode", "Mode name is required.", success=False
+                return rei_response("profile_save", "Quick Mode", "Mode name is required.", success=False
                 )
             self._profiles.save_profile(
                 name,
@@ -1614,7 +2064,7 @@ class MainControlPanel(QWidget):
             self._profile_form_box.hide()
             self._refresh_profile_buttons()
             verb = "Updated" if self._editing_profile_old_name else "Saved"
-            return format_rei_response("profile_save", Emotion.HAPPY, "Quick Mode", f"{verb} mode '{name}'.")
+            return rei_response("profile_save", "Quick Mode", f"{verb} mode '{name}'.")
 
         self._dispatch_local("profile_save", _op)
 
@@ -1646,13 +2096,7 @@ class MainControlPanel(QWidget):
         self._cb_list_host.show()
 
     def _on_inspect_ram_processes(self) -> None:
-        self._shortcut_form_box.hide()
-        self._confirm_box.hide()
-        self._note_timing_box.hide()
-        self._profile_form_box.hide()
-        self._port_query_box.hide()
-        self._disk_scan_box.hide()
-        self._crop_box.hide()
+        self._hide_rei_forms()
 
         def _op() -> ActionResponse:
             self._rei_image_preview.clear()
@@ -1660,32 +2104,22 @@ class MainControlPanel(QWidget):
             items = self._backend.list_top_ram_processes(limit=8)
             if not items:
                 self._cb_list_host.hide()
-                return format_rei_response(
-                    "ram_consumers", Emotion.IDLE, "Top RAM Consumers", "No process metrics available.", success=False
+                return rei_response("ram_consumers", "Top RAM Consumers", "No process metrics available.", success=False
                 )
             self._populate_process_rows([(pid, name, f"{mb:.1f} MB") for pid, name, mb in items])
-            return format_rei_response(
-                "ram_consumers",
-                Emotion.HAPPY,
-                "Top RAM Consumers",
+            return rei_response("ram_consumers", "Top RAM Consumers",
                 "Click End next to a process to terminate it (asks confirmation):",
             )
 
         self._dispatch_local("ram_consumers", _op)
 
     def _open_port_query_form(self) -> None:
-        self._shortcut_form_box.hide()
-        self._confirm_box.hide()
-        self._note_timing_box.hide()
-        self._profile_form_box.hide()
-        self._disk_scan_box.hide()
+        self._hide_rei_forms(keep=self._port_query_box)
         self._cb_list_host.hide()
         self._rei_image_preview.clear()
         self._rei_image_preview.hide()
         self._port_query_box.show()
-        self._set_emotion_badge(Emotion.IDLE)
-        self._rei_title.setText("Port Inspector")
-        self._rei_body.setText(format_feedback_html("Enter a port number below and click Find.", Emotion.IDLE))
+        self._set_rei_idle_prompt("Port Inspector", "Enter a port number below and click Find.")
         self._pq_port.setFocus()
 
     def _run_port_check(self) -> None:
@@ -1697,25 +2131,17 @@ class MainControlPanel(QWidget):
             items = self._backend.find_port_processes(port)
             if not items:
                 self._cb_list_host.hide()
-                return format_rei_response(
-                    "port_check", Emotion.IDLE, f"Port {port}", f"No active process is bound to port {port}."
-                )
+                return rei_response("port_check", f"Port {port}", f"No active process is bound to port {port}."
+                , emotion=Emotion.IDLE)
             self._populate_process_rows([(pid, name, status) for pid, name, status in items])
-            return format_rei_response(
-                "port_check",
-                Emotion.HAPPY,
-                f"Port {port}",
+            return rei_response("port_check", f"Port {port}",
                 f"Found {len(items)} process(es) on port {port}. Click End to terminate:",
             )
 
         self._dispatch_local("port_check", _op)
 
     def _open_disk_scan_form(self) -> None:
-        self._shortcut_form_box.hide()
-        self._confirm_box.hide()
-        self._note_timing_box.hide()
-        self._profile_form_box.hide()
-        self._port_query_box.hide()
+        self._hide_rei_forms(keep=self._disk_scan_box)
         self._cb_list_host.hide()
         self._rei_image_preview.clear()
         self._rei_image_preview.hide()
@@ -1729,10 +2155,9 @@ class MainControlPanel(QWidget):
             self._ds_scope.addItem("All Drives (Full PC)", drives)
 
         self._disk_scan_box.show()
-        self._set_emotion_badge(Emotion.IDLE)
-        self._rei_title.setText("Large File Finder")
-        self._rei_body.setText(
-            format_feedback_html("Select a scan scope below and click Scan (or pick a custom folder).", Emotion.IDLE)
+        self._set_rei_idle_prompt(
+            "Large File Finder",
+            "Select a scan scope below and click Scan (or pick a custom folder).",
         )
 
     def _run_disk_scan(self) -> None:
@@ -1799,7 +2224,7 @@ class MainControlPanel(QWidget):
             self.alarm_triggered.emit(msg)
             self._dispatch_local(
                 "note_timer_due",
-                lambda m=msg: format_rei_response("note_timer_due", Emotion.HAPPY, "Note Timer", m),
+                lambda m=msg: rei_response("note_timer_due", "Note Timer", m),
             )
         self._notes_widget.refresh_notes()
         self.overlay_sync_needed.emit()
@@ -1850,10 +2275,7 @@ class MainControlPanel(QWidget):
         dlg.exec()
 
     def _on_list_clipboard(self) -> None:
-        self._shortcut_form_box.hide()
-        self._confirm_box.hide()
-        self._note_timing_box.hide()
-        self._disk_scan_box.hide()
+        self._hide_rei_forms()
         self._on_clipboard_changed()
 
         def _inspect() -> ActionResponse:
@@ -1867,12 +2289,8 @@ class MainControlPanel(QWidget):
 
             if not self._clipboard_history:
                 self._cb_list_host.hide()
-                return format_rei_response(
-                    "clipboard_show",
-                    Emotion.IDLE,
-                    "Clipboard History",
-                    "Clipboard history is empty.",
-                )
+                return rei_response("clipboard_show", "Clipboard History",
+                    "Clipboard history is empty.", emotion=Emotion.IDLE)
 
             avail_w = max(240, self._rei_body_scroll.viewport().width() - 12)
             for idx, entry in enumerate(self._clipboard_history):
@@ -1917,10 +2335,7 @@ class MainControlPanel(QWidget):
                     self._cb_list_layout.addWidget(btn)
 
             self._cb_list_host.show()
-            return format_rei_response(
-                "clipboard_show",
-                Emotion.HAPPY,
-                "Clipboard History (Last 15)",
+            return rei_response("clipboard_show", "Clipboard History (Last 15)",
                 "Left-click to copy (right-click images to preview):",
             )
 
@@ -1940,10 +2355,7 @@ class MainControlPanel(QWidget):
             desc = flat[:50] + ("..." if len(flat) > 50 else "")
         self._dispatch_local(
             "clipboard_pick",
-            lambda n=idx + 1, d=desc: format_rei_response(
-                "clipboard_pick",
-                Emotion.HAPPY,
-                "Clipboard",
+            lambda n=idx + 1, d=desc: rei_response("clipboard_pick", "Clipboard",
                 f"Copied #{n}: {d}",
             ),
         )
@@ -2007,10 +2419,7 @@ class MainControlPanel(QWidget):
             if self._power_timer_mode == "Shutdown":
                 self._backend.cancel_scheduled_shutdown()
             self._start_local_countdown("Sleep", minutes * 60)
-            return format_rei_response(
-                "power_timer_sleep_start",
-                Emotion.HAPPY,
-                "Power Timer",
+            return rei_response("power_timer_sleep_start", "Power Timer",
                 f"Sleep timer started for {minutes} minute(s) (active while app stays open).",
             )
 
@@ -2023,12 +2432,8 @@ class MainControlPanel(QWidget):
         if self._power_timer_mode == "Sleep":
             def _cancel_sleep() -> ActionResponse:
                 self._stop_local_countdown()
-                return format_rei_response(
-                    "power_timer_cancel_sleep",
-                    Emotion.IDLE,
-                    "Power Timer",
-                    "Scheduled sleep timer cancelled.",
-                )
+                return rei_response("power_timer_cancel_sleep", "Power Timer",
+                    "Scheduled sleep timer cancelled.", emotion=Emotion.IDLE)
 
             self._dispatch_local("power_timer_cancel_sleep", _cancel_sleep)
 
@@ -2085,13 +2490,9 @@ class MainControlPanel(QWidget):
             return
         if self._is_busy:
             self.show_busy_warning(
-                format_rei_response(
-                    action_id,
-                    Emotion.WARNING,
-                    "Operation In Progress",
+                rei_response(action_id, "Operation In Progress",
                     "Another operation is currently executing. Wait for completion before starting a new one.",
-                    success=False,
-                )
+                    success=False, warning=True)
             )
             return
         self.show_response(fn())
@@ -2102,7 +2503,7 @@ class MainControlPanel(QWidget):
     def _emit_local(self, action_id: str, emotion: Emotion, title: str, detail: str) -> None:
         self._dispatch_local(
             action_id,
-            lambda: format_rei_response(action_id, emotion, title, detail),
+            lambda: rei_response(action_id, title, detail, emotion=emotion),
         )
 
     def _refresh_explorer_badges(self) -> None:
@@ -2225,6 +2626,26 @@ class MainControlPanel(QWidget):
                 border-radius: 6px;
                 padding: 5px 8px;
                 color: {TEXT_PRIMARY};
+            }}
+            QComboBox {{
+                padding-right: 22px;
+            }}
+            QComboBox::drop-down {{
+                subcontrol-origin: padding;
+                subcontrol-position: top right;
+                width: 22px;
+                border: none;
+                background: transparent;
+            }}
+            QComboBox::down-arrow {{
+                image: url({themed_chevron_url(TEXT_MUTED)});
+                width: 12px;
+                height: 12px;
+                border: none;
+                background: transparent;
+            }}
+            QComboBox::down-arrow:hover {{
+                image: url({themed_chevron_url(ACCENT_ORANGE)});
             }}
             QComboBox QAbstractItemView {{
                 background-color: {BG_PANEL};

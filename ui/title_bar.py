@@ -2,11 +2,12 @@
 
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import QByteArray, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QWidget
 
-from ui.theme import ACCENT_ORANGE, BG_PANEL, BORDER_SUBTLE, BTN_HOVER, TEXT_MUTED, TEXT_PRIMARY
+from ui.theme import ACCENT_HOVER, ACCENT_ORANGE, BG_PANEL, BORDER_SUBTLE, BTN_HOVER, TEXT_MUTED, TEXT_PRIMARY
 
 NAV_ICONS_DIR = Path(__file__).resolve().parent.parent / "assets" / "icons"
 NAV_ITEMS: tuple[tuple[str, str, str], ...] = (
@@ -19,15 +20,37 @@ NAV_ITEMS: tuple[tuple[str, str, str], ...] = (
 )
 
 
-def load_themed_svg_icon(filename: str, color: str) -> QIcon:
-    """Load an SVG icon from assets/icons, substituting currentColor."""
+def _render_svg_pixmap(svg_bytes: bytes, logical_size: int = 24, dpr: float = 3.0) -> QPixmap:
+    """Rasterize SVG bytes at HiDPI resolution so icons stay crisp at any scale."""
+    px = max(16, int(round(logical_size * dpr)))
+    pm = QPixmap(px, px)
+    pm.fill(Qt.GlobalColor.transparent)
+    renderer = QSvgRenderer(QByteArray(svg_bytes))
+    if renderer.isValid():
+        painter = QPainter(pm)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        renderer.render(painter)
+        painter.end()
+    pm.setDevicePixelRatio(dpr)
+    return pm
+
+
+def load_themed_svg_icon(filename: str, color: str, *, hover_color: str | None = None, size: int = 20) -> QIcon:
+    """Load an SVG icon from assets/icons at HiDPI resolution, substituting currentColor."""
     path = NAV_ICONS_DIR / filename
     if not path.exists():
         return QIcon()
-    svg_data = path.read_text(encoding="utf-8").replace("currentColor", color).encode("utf-8")
-    pm = QPixmap()
-    pm.loadFromData(svg_data, "SVG")
-    return QIcon(pm)
+    raw_svg = path.read_text(encoding="utf-8")
+    icon = QIcon()
+    normal_pm = _render_svg_pixmap(raw_svg.replace("currentColor", color).encode("utf-8"), logical_size=size)
+    icon.addPixmap(normal_pm, QIcon.Mode.Normal, QIcon.State.Off)
+    if hover_color:
+        active_pm = _render_svg_pixmap(
+            raw_svg.replace("currentColor", hover_color).encode("utf-8"), logical_size=size
+        )
+        icon.addPixmap(active_pm, QIcon.Mode.Active, QIcon.State.Off)
+    return icon
 
 
 def load_nav_icon(stem: str, code: str, color: str = TEXT_MUTED) -> QIcon:
@@ -39,10 +62,12 @@ def load_nav_icon(stem: str, code: str, color: str = TEXT_MUTED) -> QIcon:
             if not icon.isNull():
                 return icon
     if (NAV_ICONS_DIR / f"{stem}.svg").exists():
-        ic = load_themed_svg_icon(f"{stem}.svg", color)
+        ic = load_themed_svg_icon(f"{stem}.svg", color, size=18)
         if not ic.isNull():
             return ic
-    pm = QPixmap(24, 24)
+    dpr = 3.0
+    pm = QPixmap(int(24 * dpr), int(24 * dpr))
+    pm.setDevicePixelRatio(dpr)
     pm.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pm)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -50,7 +75,7 @@ def load_nav_icon(stem: str, code: str, color: str = TEXT_MUTED) -> QIcon:
     painter.setPen(QPen(QColor(BORDER_SUBTLE), 1))
     painter.drawRoundedRect(1, 1, 22, 22, 6, 6)
     painter.setPen(QColor(color))
-    painter.drawText(pm.rect(), Qt.AlignmentFlag.AlignCenter, code)
+    painter.drawText(0, 0, 24, 24, Qt.AlignmentFlag.AlignCenter, code)
     painter.end()
     return QIcon(pm)
 
@@ -78,13 +103,28 @@ class TitleBar(QFrame):
         lay.setContentsMargins(12, 0, 0, 0)
         lay.setSpacing(6)
 
-        badge = QLabel("R0", self)
+        badge = QLabel(self)
         badge.setFixedSize(20, 20)
         badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        badge.setStyleSheet(
-            f"background-color: {BG_PANEL}; color: {ACCENT_ORANGE}; "
-            f"border: 1px solid {ACCENT_ORANGE}; border-radius: 5px; font-size: 10px; font-weight: 700;"
-        )
+        app_icon_path = NAV_ICONS_DIR / "app_icon.png"
+        app_pm = QPixmap(str(app_icon_path)) if app_icon_path.exists() else QPixmap()
+        if not app_pm.isNull():
+            dpr = 3.0
+            scaled_pm = app_pm.scaled(
+                int(20 * dpr),
+                int(20 * dpr),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            scaled_pm.setDevicePixelRatio(dpr)
+            badge.setPixmap(scaled_pm)
+            badge.setStyleSheet("background: transparent; border: none;")
+        else:
+            badge.setText("R0")
+            badge.setStyleSheet(
+                f"background-color: {BG_PANEL}; color: {ACCENT_ORANGE}; "
+                f"border: 1px solid {ACCENT_ORANGE}; border-radius: 5px; font-size: 10px; font-weight: 700;"
+            )
 
         title_lbl = QLabel(title, self)
         title_lbl.setStyleSheet(
@@ -143,10 +183,10 @@ class TitleBar(QFrame):
             f"QPushButton:hover {{ background-color: #E81123; }}"
         )
 
-        self._icon_min = load_themed_svg_icon("win_min.svg", TEXT_PRIMARY)
-        self._icon_max = load_themed_svg_icon("win_max.svg", TEXT_PRIMARY)
-        self._icon_restore = load_themed_svg_icon("win_restore.svg", TEXT_PRIMARY)
-        self._icon_close = load_themed_svg_icon("win_close.svg", TEXT_PRIMARY)
+        self._icon_min = load_themed_svg_icon("win_min.svg", TEXT_MUTED, hover_color=ACCENT_HOVER, size=14)
+        self._icon_max = load_themed_svg_icon("win_max.svg", TEXT_MUTED, hover_color=ACCENT_HOVER, size=14)
+        self._icon_restore = load_themed_svg_icon("win_restore.svg", TEXT_MUTED, hover_color=ACCENT_HOVER, size=14)
+        self._icon_close = load_themed_svg_icon("win_close.svg", TEXT_MUTED, hover_color="#FFFFFF", size=14)
 
         min_btn = QPushButton(self)
         min_btn.setFixedSize(38, 36)

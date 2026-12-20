@@ -888,3 +888,70 @@ def force_foreground_window(hwnd: int) -> None:
         ctypes.windll.user32.SetForegroundWindow(wintypes.HWND(hwnd))
     except OSError:
         pass
+
+
+class _MARGINS(ctypes.Structure):
+    _fields_ = [
+        ("cxLeftWidth", ctypes.c_int),
+        ("cxRightWidth", ctypes.c_int),
+        ("cyTopHeight", ctypes.c_int),
+        ("cyBottomHeight", ctypes.c_int),
+    ]
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
+class _NCCALCSIZE_PARAMS(ctypes.Structure):
+    _fields_ = [
+        ("rgrc", wintypes.RECT * 3),
+        ("lppos", ctypes.c_void_p),
+    ]
+
+
+def enable_native_frameless_snap(hwnd: int) -> None:
+    """Attach native WS_CAPTION/WS_THICKFRAME and DWM shadow to a frameless Qt window."""
+    if sys.platform != "win32" or not hwnd:
+        return
+    try:
+        user32 = ctypes.windll.user32
+        gwl_style = -16
+        ws_style = 0x00C00000 | 0x00040000 | 0x00020000 | 0x00010000 | 0x00080000
+        cur = user32.GetWindowLongW(wintypes.HWND(hwnd), gwl_style)
+        user32.SetWindowLongW(wintypes.HWND(hwnd), gwl_style, cur | ws_style)
+        margins = _MARGINS(0, 0, 1, 0)
+        ctypes.windll.dwmapi.DwmExtendFrameIntoClientArea(wintypes.HWND(hwnd), ctypes.byref(margins))
+        swp_flags = 0x0020 | 0x0002 | 0x0001 | 0x0004 | 0x0010
+        user32.SetWindowPos(wintypes.HWND(hwnd), None, 0, 0, 0, 0, swp_flags)
+    except OSError:
+        pass
+
+
+def adjust_maximized_nccalcsize(hwnd: int, lparam: int) -> None:
+    """Clip WM_NCCALCSIZE rect to the monitor work area when maximized so taskbar is respected."""
+    if sys.platform != "win32" or not hwnd or not lparam:
+        return
+    try:
+        user32 = ctypes.windll.user32
+        if not user32.IsZoomed(wintypes.HWND(hwnd)):
+            return
+        mon = user32.MonitorFromWindow(wintypes.HWND(hwnd), 2)
+        if not mon:
+            return
+        mi = _MONITORINFO()
+        mi.cbSize = ctypes.sizeof(_MONITORINFO)
+        if not user32.GetMonitorInfoW(mon, ctypes.byref(mi)):
+            return
+        params = _NCCALCSIZE_PARAMS.from_address(int(lparam))
+        params.rgrc[0].left = mi.rcWork.left
+        params.rgrc[0].top = mi.rcWork.top
+        params.rgrc[0].right = mi.rcWork.right
+        params.rgrc[0].bottom = mi.rcWork.bottom
+    except OSError:
+        pass

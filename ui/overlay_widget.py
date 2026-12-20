@@ -1,5 +1,7 @@
 """Frameless, box-free desktop overlay and dedicated dimmed position/size editor."""
 
+import math
+
 from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtGui import (
     QColor,
@@ -17,12 +19,19 @@ from core.tools import AppSettingsStore, NotesStore, format_note_remaining
 from ui.theme import ACCENT_ORANGE, BG_PANEL, BORDER_SUBTLE, TEXT_PRIMARY, make_button
 
 
-def _build_overlay_lines(notes: NotesStore, timer_text: str = "") -> list[tuple[str, QColor, bool]]:
-    """Build (display_text, fill_color, bold) lines with zero brackets or frames."""
-    lines: list[tuple[str, QColor, bool]] = []
+def _build_overlay_lines(
+    notes: NotesStore,
+    timer_text: str = "",
+    default_color: str = "",
+    default_family: str = "Segoe UI",
+) -> list[tuple[str, QColor, bool, str]]:
+    """Build (display_text, fill_color, bold, font_family) lines with zero brackets or frames."""
+    lines: list[tuple[str, QColor, bool, str]] = []
+    base_fam = default_family or "Segoe UI"
     if timer_text.strip():
-        lines.append((timer_text.strip(), QColor("#FF8A4C"), True))
+        lines.append((timer_text.strip(), QColor("#FF8A4C"), True, base_fam))
 
+    fallback_qcolor = QColor(default_color) if default_color and QColor(default_color).isValid() else None
     overlay_notes = notes.list_overlay()
     for item in overlay_notes[:8]:
         title = str(item.get("title", "")).strip()
@@ -38,37 +47,52 @@ def _build_overlay_lines(notes: NotesStore, timer_text: str = "") -> list[tuple[
         if rem_txt:
             label = f"{label}  ({rem_txt})"
 
+        item_col_str = str(item.get("color", "")).strip()
+        item_qcol = QColor(item_col_str) if item_col_str and QColor(item_col_str).isValid() else fallback_qcolor
+        item_fam = str(item.get("font_family", "")).strip() or base_fam
+
         if done:
             color = QColor("#9AA4B8")
         elif is_due:
             color = QColor("#F59E0B")
+        elif item_qcol is not None:
+            color = QColor(item_qcol)
         else:
             color = QColor("#F5F7FA")
-        lines.append((label, color, False))
+        lines.append((label, color, False, item_fam))
 
     if not lines:
-        lines.append(("No overlay notes selected", QColor("#CFD6E3"), False))
+        lines.append(("No overlay notes selected", fallback_qcolor or QColor("#CFD6E3"), False, base_fam))
     return lines
 
 
-def _font_for(bold: bool, scale: float) -> QFont:
-    pt = max(7, round((12 if bold else 11) * scale))
-    font = QFont("Segoe UI", pt)
+def _font_for(bold: bool, scale: float, family: str = "Segoe UI", gui_scale: float = 1.0) -> QFont:
+    font = QFont(family or "Segoe UI")
+    div = gui_scale if gui_scale > 0.1 else 1.0
+    font.setPointSizeF(max(4.0, (12.0 if bold else 11.0) * scale / div))
     font.setBold(bold)
     return font
 
 
+def _outline_width(scale: float, gui_scale: float = 1.0) -> float:
+    div = gui_scale if gui_scale > 0.1 else 1.0
+    return max(1.2, min(10.0, (3.0 * scale) / div))
+
+
 def _paint_outlined_lines(
     painter: QPainter,
-    lines: list[tuple[str, QColor, bool]],
+    lines: list[tuple[str, QColor, bool, str]],
     *,
     scale: float = 1.0,
-    pad_x: int = 10,
+    gui_scale: float = 1.0,
+    pad_x: int = 8,
     pad_y: int = 6,
 ) -> None:
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
-    pen_w = max(2.0, min(5.5, 3.0 * scale))
+    div = gui_scale if gui_scale > 0.1 else 1.0
+    eff = scale / div
+    pen_w = _outline_width(scale, gui_scale)
     outline_pen = QPen(
         QColor(10, 12, 16, 238),
         pen_w,
@@ -76,35 +100,44 @@ def _paint_outlined_lines(
         Qt.PenCapStyle.RoundCap,
         Qt.PenJoinStyle.RoundJoin,
     )
-    gap = max(4, round(6 * scale))
-    y = pad_y
-    for display, color, bold in lines:
-        font = _font_for(bold, scale)
+    pad_stroke = math.ceil(pen_w)
+    px = max(5, round(pad_x * min(1.5, eff)))
+    py = max(4, round(pad_y * min(1.5, eff)))
+    gap = max(2, round(5 * eff))
+    y = py + pad_stroke
+    for display, color, bold, fam in lines:
+        font = _font_for(bold, scale, fam, gui_scale)
         fm = QFontMetrics(font)
-        baseline_y = y + fm.ascent() + 1
+        baseline_y = y + fm.ascent()
         path = QPainterPath()
-        path.addText(pad_x, baseline_y, font, display)
+        path.addText(px + pad_stroke, baseline_y, font, display)
         painter.strokePath(path, outline_pen)
         painter.fillPath(path, color)
-        y += fm.height() + 4 + gap
+        y += fm.height() + pad_stroke + gap
 
 
 def _measure_overlay_size(
-    lines: list[tuple[str, QColor, bool]],
+    lines: list[tuple[str, QColor, bool, str]],
     *,
     scale: float = 1.0,
-    pad_x: int = 10,
+    gui_scale: float = 1.0,
+    pad_x: int = 8,
     pad_y: int = 6,
 ) -> tuple[int, int]:
-    gap = max(4, round(6 * scale))
-    max_w = 120
-    total_h = pad_y
-    for display, _color, bold in lines:
-        fm = QFontMetrics(_font_for(bold, scale))
-        rect = fm.boundingRect(display)
-        max_w = max(max_w, rect.width() + pad_x * 2)
-        total_h += fm.height() + 4 + gap
-    return max_w + 10, total_h + pad_y
+    div = gui_scale if gui_scale > 0.1 else 1.0
+    eff = scale / div
+    pen_pad = math.ceil(_outline_width(scale, gui_scale))
+    px = max(5, round(pad_x * min(1.5, eff)))
+    py = max(4, round(pad_y * min(1.5, eff)))
+    gap = max(2, round(5 * eff))
+    max_w = 24
+    total_h = py + pen_pad
+    for display, _color, bold, fam in lines:
+        fm = QFontMetrics(_font_for(bold, scale, fam, gui_scale))
+        text_w = max(fm.horizontalAdvance(display), fm.boundingRect(display).width())
+        max_w = max(max_w, text_w + (px + pen_pad) * 2)
+        total_h += fm.height() + pen_pad + gap
+    return int(math.ceil(max_w)), int(math.ceil(total_h - gap + py))
 
 
 class DesktopOverlayWidget(QWidget):
@@ -120,7 +153,7 @@ class DesktopOverlayWidget(QWidget):
         self._notes = notes
         self._settings = settings
         self._timer_text = ""
-        self._lines: list[tuple[str, QColor, bool]] = []
+        self._lines: list[tuple[str, QColor, bool, str]] = []
 
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
@@ -152,14 +185,22 @@ class DesktopOverlayWidget(QWidget):
 
     def refresh_content(self) -> None:
         scale = self._settings.get_overlay_scale()
-        self._lines = _build_overlay_lines(self._notes, self._timer_text)
-        w, h = _measure_overlay_size(self._lines, scale=scale)
+        gui_scale = self._settings.get_gui_scale()
+        family = self._settings.get_notes_font_family()
+        note_color = self._settings.get_notes_color()
+        self._lines = _build_overlay_lines(self._notes, self._timer_text, note_color, family)
+        w, h = _measure_overlay_size(self._lines, scale=scale, gui_scale=gui_scale)
         self.setFixedSize(w, h)
         self.update()
 
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
-        _paint_outlined_lines(painter, self._lines, scale=self._settings.get_overlay_scale())
+        _paint_outlined_lines(
+            painter,
+            self._lines,
+            scale=self._settings.get_overlay_scale(),
+            gui_scale=self._settings.get_gui_scale(),
+        )
 
 
 class _DraggableOverlayPreview(QWidget):
@@ -168,10 +209,17 @@ class _DraggableOverlayPreview(QWidget):
     _HANDLE_HALF = 5
     _HANDLES = ("tl", "tm", "tr", "ml", "mr", "bl", "bm", "br")
 
-    def __init__(self, lines: list[tuple[str, QColor, bool]], initial_scale: float, parent: QWidget) -> None:
+    def __init__(
+        self,
+        lines: list[tuple[str, QColor, bool, str]],
+        initial_scale: float,
+        gui_scale: float,
+        parent: QWidget,
+    ) -> None:
         super().__init__(parent)
         self._lines = lines
-        self.overlay_scale = max(0.7, min(2.5, initial_scale))
+        self._gui_scale = gui_scale
+        self.overlay_scale = max(0.3, min(8.0, initial_scale))
         self._mode = ""  # "" | "move" | handle name
         self._press_parent_pos = QPoint()
         self._start_geo = QRect()
@@ -182,7 +230,13 @@ class _DraggableOverlayPreview(QWidget):
         self._update_size()
 
     def _update_size(self) -> None:
-        w, h = _measure_overlay_size(self._lines, scale=self.overlay_scale, pad_x=14, pad_y=10)
+        w, h = _measure_overlay_size(
+            self._lines,
+            scale=self.overlay_scale,
+            gui_scale=self._gui_scale,
+            pad_x=9,
+            pad_y=7,
+        )
         self.setFixedSize(w, h)
         self.update()
 
@@ -220,13 +274,21 @@ class _DraggableOverlayPreview(QWidget):
 
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
-        _paint_outlined_lines(painter, self._lines, scale=self.overlay_scale, pad_x=14, pad_y=10)
+        _paint_outlined_lines(
+            painter,
+            self._lines,
+            scale=self.overlay_scale,
+            gui_scale=self._gui_scale,
+            pad_x=9,
+            pad_y=7,
+        )
 
-        # Subtle guide frame and 8 resize handles shown ONLY inside Edit Pos
+        # Subtle guide frame and 8 resize handles tightly framing text corners
         pen = QPen(QColor(ACCENT_ORANGE), 1.5, Qt.PenStyle.DashLine)
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawRect(self._HANDLE_HALF, self._HANDLE_HALF, self.width() - 10, self.height() - 10)
+        r = self._HANDLE_HALF
+        painter.drawRect(r, r, self.width() - (r * 2) - 1, self.height() - (r * 2) - 1)
 
         painter.setPen(QPen(QColor("#111318"), 1))
         painter.setBrush(QColor(ACCENT_ORANGE))
@@ -277,7 +339,7 @@ class _DraggableOverlayPreview(QWidget):
         else:
             factor = rx if abs(rx - 1.0) >= abs(ry - 1.0) else ry
 
-        new_scale = max(0.7, min(2.5, round(self._start_scale * max(0.3, factor), 2)))
+        new_scale = max(0.3, min(8.0, round(self._start_scale * max(0.15, factor), 2)))
         if abs(new_scale - self.overlay_scale) >= 0.01:
             self.overlay_scale = new_scale
             self._update_size()
@@ -286,6 +348,17 @@ class _DraggableOverlayPreview(QWidget):
             nx = max(0, min(nx, max(0, parent.width() - self.width())))
             ny = max(0, min(ny, max(0, parent.height() - self.height())))
             self.move(nx, ny)
+        event.accept()
+
+    def wheelEvent(self, event) -> None:  # type: ignore[override]
+        delta = event.angleDelta().y()
+        if delta == 0:
+            return
+        step = 0.08 if delta > 0 else -0.08
+        new_scale = max(0.3, min(8.0, round(self.overlay_scale + step, 2)))
+        if abs(new_scale - self.overlay_scale) >= 0.01:
+            self.overlay_scale = new_scale
+            self._update_size()
         event.accept()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
@@ -321,8 +394,18 @@ class OverlayPositionEditorDialog(QDialog):
         geo = screen.geometry() if screen is not None else self.geometry()
         self.setGeometry(geo)
 
-        lines = _build_overlay_lines(notes, timer_text)
-        self._preview = _DraggableOverlayPreview(lines, settings.get_overlay_scale(), self)
+        lines = _build_overlay_lines(
+            notes,
+            timer_text,
+            settings.get_notes_color(),
+            settings.get_notes_font_family(),
+        )
+        self._preview = _DraggableOverlayPreview(
+            lines,
+            settings.get_overlay_scale(),
+            settings.get_gui_scale(),
+            self,
+        )
 
         saved_pos = settings.get_overlay_pos()
         if saved_pos is not None:

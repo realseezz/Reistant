@@ -98,6 +98,28 @@ try {
     }
 
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+    Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+        ($_.Name -match '^pythonw?\.exe$') -and ($_.CommandLine -match 'Reistant[\\/]main\.py')
+    } | ForEach-Object {
+        Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+    $LegacyStorage = Join-Path $InstallDir 'storage'
+    $PersistentStorage = Join-Path (Join-Path $env:APPDATA 'Reistant') 'storage'
+    if (Test-Path -LiteralPath $LegacyStorage) {
+        New-Item -ItemType Directory -Path $PersistentStorage -Force | Out-Null
+        Get-ChildItem -LiteralPath $LegacyStorage -Recurse -File -Force | ForEach-Object {
+            if ($_.Name -eq '.gitkeep') { return }
+            $rel = $_.FullName.Substring($LegacyStorage.Length).TrimStart('\', '/')
+            $targetFile = Join-Path $PersistentStorage $rel
+            if (-not (Test-Path -LiteralPath $targetFile)) {
+                $targetDir = Split-Path -Parent $targetFile
+                if ($targetDir -and -not (Test-Path -LiteralPath $targetDir)) {
+                    New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
+                }
+                Copy-Item -LiteralPath $_.FullName -Destination $targetFile -Force
+            }
+        }
+    }
     $Excluded = @('storage', '.git', '.venv', 'venv', '__pycache__', 'AGENTS.md', 'PLAN.md')
     Get-ChildItem -LiteralPath $SrcRoot -Force | ForEach-Object {
         if ($Excluded -contains $_.Name) { return }
@@ -124,12 +146,16 @@ try {
     $WshShell = New-Object -ComObject WScript.Shell
     $DesktopLnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Reistant.lnk'
     $StartMenuLnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'Reistant.lnk'
+    $AppIconIco = Join-Path $InstallDir 'assets\icons\app_icon.ico'
     foreach ($lnkPath in @($DesktopLnk, $StartMenuLnk)) {
         $sc = $WshShell.CreateShortcut($lnkPath)
         $sc.TargetPath = $VenvPythonW
         $sc.Arguments = "`"$InstallDir\main.py`""
         $sc.WorkingDirectory = $InstallDir
         $sc.Description = 'Reistant Desktop Utility'
+        if (Test-Path -LiteralPath $AppIconIco) {
+            $sc.IconLocation = "$AppIconIco,0"
+        }
         $sc.Save()
     }
 

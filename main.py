@@ -11,7 +11,8 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from core.actions import register_all_actions
 from core.dispatcher import ActionDispatcher
-from core.identity import APP_NAME, APP_VERSION, format_rei_response
+from core.identity import APP_NAME, APP_VERSION, rei_response
+from core.instance_lock import SingleInstanceGuard
 from core.logger import ActivityLogger
 from core.models import Emotion
 from core.tools import AppSettingsStore
@@ -26,6 +27,11 @@ from ui.theme import ACCENT_ORANGE, BG_DARK
 
 
 def _build_tray_icon() -> QIcon:
+    icon_path = Path(__file__).resolve().parent / "assets" / "icons" / "app_icon.png"
+    if icon_path.exists():
+        ic = QIcon(str(icon_path))
+        if not ic.isNull():
+            return ic
     pm = QPixmap(32, 32)
     pm.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pm)
@@ -43,11 +49,28 @@ def main() -> int:
     scale = settings.get_gui_scale()
     if abs(scale - 1.0) > 1e-3:
         os.environ["QT_SCALE_FACTOR"] = str(scale)
+    else:
+        os.environ.pop("QT_SCALE_FACTOR", None)
 
     configure_high_dpi()
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
+    app_icon = _build_tray_icon()
+    app.setWindowIcon(app_icon)
     app.setQuitOnLastWindowClosed(False)
+
+    window_ref: list[MainControlPanel | None] = [None]
+
+    def bring_to_front() -> None:
+        win = window_ref[0]
+        if win is not None:
+            win.showNormal()
+            win.raise_()
+            win.activateWindow()
+
+    instance_guard = SingleInstanceGuard(parent=app)
+    if not instance_guard.try_acquire(bring_to_front):
+        return 0
 
     backend = get_backend()
     logger = ActivityLogger()
@@ -62,6 +85,7 @@ def main() -> int:
         settings=settings,
         local_runner=dispatcher.run_local,
     )
+    window_ref[0] = window
 
     dispatcher.working_started.connect(window.set_working)
     dispatcher.confirm_requested.connect(window.show_confirm)
@@ -72,18 +96,21 @@ def main() -> int:
     window.confirm_accepted.connect(lambda aid: dispatcher.trigger(aid, confirmed=True))
     window.confirm_rejected.connect(
         lambda aid: window.show_response(
-            format_rei_response(aid, Emotion.IDLE, "Operation Cancelled", "User confirmation was not granted.")
+            rei_response(aid, "Operation Cancelled", "User confirmation was not granted.", emotion=Emotion.IDLE)
         )
     )
     window.local_feedback.connect(window.show_response)
 
     def restart_app() -> None:
-        subprocess.Popen([sys.executable, str(Path(__file__).resolve())])
+        instance_guard.release()
+        env = os.environ.copy()
+        env.pop("QT_SCALE_FACTOR", None)
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve())], env=env)
         app.quit()
 
     window.restart_requested.connect(restart_app)
 
-    tray = QSystemTrayIcon(_build_tray_icon(), app)
+    tray = QSystemTrayIcon(app_icon, app)
     tray.setToolTip(APP_NAME)
     tray_menu = QMenu()
     act_show = QAction("Show Window", tray_menu)
@@ -157,12 +184,12 @@ def main() -> int:
                 hotkey_mgr.register(action_key, previous)
             window.set_hotkey_display(action_key, previous)
             window.show_response(
-                format_rei_response("hotkey_set", Emotion.IDLE, "Hotkey Unavailable", err)
+                rei_response("hotkey_set", "Hotkey Unavailable", err, emotion=Emotion.IDLE)
             )
             return
         settings.set_hotkey(action_key, combo)
         msg = f"Global hotkey set to '{combo}'." if combo else "Global hotkey cleared."
-        window.show_response(format_rei_response("hotkey_set", Emotion.HAPPY, "Global Hotkey", msg))
+        window.show_response(rei_response("hotkey_set", "Global Hotkey", msg))
 
     hotkey_mgr.hotkey_triggered.connect(on_hotkey_triggered)
     window.hotkey_updated.connect(apply_hotkey)
@@ -204,7 +231,13 @@ def main() -> int:
     update_checker.check_async()
 
     app.aboutToQuit.connect(
-        lambda: (hotkey_mgr.unregister_all(), shortcuts_overlay.close(), overlay.close(), backend.set_sleep_prevention(False))
+        lambda: (
+            instance_guard.release(),
+            hotkey_mgr.unregister_all(),
+            shortcuts_overlay.close(),
+            overlay.close(),
+            backend.set_sleep_prevention(False),
+        )
     )
 
     window.show()

@@ -2,10 +2,12 @@
 
 import os
 from pathlib import Path
+import subprocess
+import sys
 from typing import Any
 
 from core.dispatcher import ActionDispatcher
-from core.identity import APP_VERSION, format_rei_response
+from core.identity import APP_VERSION, rei_response
 from core.logger import ActivityLogger
 from core.models import ActionResponse, ActionSpec, Emotion
 from core.tools import NotesStore, ProfilesStore, ShortcutsStore
@@ -21,34 +23,19 @@ def _map_command_result(
 ) -> ActionResponse:
     """Convert an OS CommandResult into a standardized Rei ActionResponse."""
     if res.permission_denied:
-        return format_rei_response(
-            action_id,
-            Emotion.WARNING,
-            title,
+        return rei_response(action_id, title,
             "Administrator privileges are required for this operation. Execution was denied.",
-            success=False,
-        )
+            success=False, warning=True)
     if res.timed_out:
-        return format_rei_response(
-            action_id,
-            Emotion.WARNING,
-            title,
+        return rei_response(action_id, title,
             "Operation timed out; the system did not respond in time.",
-            success=False,
-        )
+            success=False, warning=True)
     if not res.ok:
         detail = res.stderr or res.stdout or f"Exit code: {res.returncode}"
-        return format_rei_response(
-            action_id,
-            Emotion.WARNING,
-            title,
+        return rei_response(action_id, title,
             f"Operation could not be completed: {detail}",
-            success=False,
-        )
-    return format_rei_response(
-        action_id,
-        Emotion.HAPPY,
-        title,
+            success=False, warning=True)
+    return rei_response(action_id, title,
         success_detail,
         success=True,
     )
@@ -84,54 +71,42 @@ def register_all_actions(
         )
         if high_load:
             detail += " — System load is currently elevated."
-        return format_rei_response("system_pulse", emotion, "System Pulse", detail, success=True)
+        return rei_response("system_pulse", "System Pulse", detail, success=True, emotion=emotion)
 
     def handle_note_add(payload: dict[str, Any] | None) -> ActionResponse:
         text = str((payload or {}).get("text", "")).strip()
         if not text:
-            return format_rei_response(
-                "note_add", Emotion.IDLE, "Quick Note", "Note text cannot be empty.", success=False
+            return rei_response("note_add", "Quick Note", "Note text cannot be empty.", success=False
             )
         notes_store.add_note(text)
-        return format_rei_response(
-            "note_add", Emotion.HAPPY, "Quick Note", f"Saved to local storage: {text[:80]}"
+        return rei_response("note_add", "Quick Note", f"Saved to local storage: {text[:80]}"
         )
 
     def handle_note_list(_payload: dict[str, Any] | None) -> ActionResponse:
         items = notes_store.list_notes(limit=5)
         if not items:
-            return format_rei_response(
-                "note_list", Emotion.IDLE, "Quick Notes", "No saved notes found."
-            )
+            return rei_response("note_list", "Quick Notes", "No saved notes found."
+            , emotion=Emotion.IDLE)
         summary = "\n".join(f"- {i['text'][:70]}" for i in items)
-        return format_rei_response(
-            "note_list", Emotion.HAPPY, "Quick Notes", f"Latest {len(items)} note(s):\n{summary}"
+        return rei_response("note_list", "Quick Notes", f"Latest {len(items)} note(s):\n{summary}"
         )
 
     def handle_shortcut_launch(payload: dict[str, Any] | None) -> ActionResponse:
         name = str((payload or {}).get("name", "")).strip()
         if not name:
-            return format_rei_response(
-                "shortcut_launch", Emotion.WARNING, "Shortcut", "No shortcut name specified.", success=False
-            )
+            return rei_response("shortcut_launch", "Shortcut", "No shortcut name specified.", success=False, warning=True)
         try:
             target = shortcuts_store.launch(name)
-            return format_rei_response(
-                "shortcut_launch", Emotion.HAPPY, "Shortcut", f"Launched '{name}' ({target})."
+            return rei_response("shortcut_launch", "Shortcut", f"Launched '{name}' ({target})."
             )
         except (KeyError, OSError) as exc:
-            return format_rei_response(
-                "shortcut_launch", Emotion.WARNING, "Shortcut", f"Launch failed: {exc}", success=False
-            )
+            return rei_response("shortcut_launch", "Shortcut", f"Launch failed: {exc}", success=False, warning=True)
 
     def handle_shortcut_remove(payload: dict[str, Any] | None) -> ActionResponse:
         name = str((payload or {}).get("name", "")).strip()
         if not name or not shortcuts_store.remove_shortcut(name):
-            return format_rei_response(
-                "shortcut_remove", Emotion.WARNING, "Folder Shortcut", f"Shortcut '{name}' not found.", success=False
-            )
-        return format_rei_response(
-            "shortcut_remove", Emotion.HAPPY, "Folder Shortcut", f"Removed folder shortcut '{name}'."
+            return rei_response("shortcut_remove", "Folder Shortcut", f"Shortcut '{name}' not found.", success=False, warning=True)
+        return rei_response("shortcut_remove", "Folder Shortcut", f"Removed folder shortcut '{name}'."
         )
 
     def handle_power_list(_payload: dict[str, Any] | None) -> ActionResponse:
@@ -139,16 +114,13 @@ def register_all_actions(
         if not res.ok:
             return _map_command_result("power_list", "Power Plans", res, "")
         summary = ", ".join(f"{pl.name}{'*' if pl.active else ''}" for pl in plans)
-        return format_rei_response(
-            "power_list", Emotion.HAPPY, "Power Plans", f"Available plans: {summary}"
+        return rei_response("power_list", "Power Plans", f"Available plans: {summary}"
         )
 
     def handle_power_set(payload: dict[str, Any] | None) -> ActionResponse:
         guid = str((payload or {}).get("guid", "")).strip()
         if not guid:
-            return format_rei_response(
-                "power_set", Emotion.WARNING, "Power Plan", "Target plan GUID was not provided.", success=False
-            )
+            return rei_response("power_set", "Power Plan", "Target plan GUID was not provided.", success=False, warning=True)
         res = backend.set_power_plan(guid)
         return _map_command_result("power_set", "Power Plan", res, f"Power plan activated: {guid}")
 
@@ -170,10 +142,7 @@ def register_all_actions(
         vis = backend.get_explorer_visibility()
         hidden_str = "Visible" if vis.show_hidden else "Hidden"
         ext_str = "Visible" if vis.show_extensions else "Hidden"
-        return format_rei_response(
-            "explorer_status",
-            Emotion.HAPPY,
-            "Explorer Visibility",
+        return rei_response("explorer_status", "Explorer Visibility",
             f"Hidden files: {hidden_str} | File extensions: {ext_str}",
         )
 
@@ -208,24 +177,14 @@ def register_all_actions(
         ok = backend.set_sleep_prevention(enabled)
         action_id = "sleep_prevent_on" if enabled else "sleep_prevent_off"
         if not ok:
-            return format_rei_response(
-                action_id,
-                Emotion.WARNING,
-                "Sleep Control",
+            return rei_response(action_id, "Sleep Control",
                 "Failed to update system sleep execution state.",
-                success=False,
-            )
+                success=False, warning=True)
         if enabled:
-            return format_rei_response(
-                action_id,
-                Emotion.HAPPY,
-                "Sleep Prevention Active",
+            return rei_response(action_id, "Sleep Prevention Active",
                 "Automatic system sleep is temporarily prevented while this app is running.",
             )
-        return format_rei_response(
-            action_id,
-            Emotion.HAPPY,
-            "Sleep Prevention Disabled",
+        return rei_response(action_id, "Sleep Prevention Disabled",
             "Standard Windows sleep timer behavior has been restored.",
         )
 
@@ -239,12 +198,10 @@ def register_all_actions(
     def handle_recent_logs(_payload: dict[str, Any] | None) -> ActionResponse:
         entries = activity_logger.read_recent(5)
         if not entries:
-            return format_rei_response(
-                "recent_logs", Emotion.IDLE, "Activity Log", "No recorded actions yet."
-            )
+            return rei_response("recent_logs", "Activity Log", "No recorded actions yet."
+            , emotion=Emotion.IDLE)
         summary = "\n".join(f"- {e.get('action_id')} ({e.get('emotion')})" for e in entries)
-        return format_rei_response(
-            "recent_logs", Emotion.HAPPY, "Activity Log", f"Latest {len(entries)} record(s):\n{summary}"
+        return rei_response("recent_logs", "Activity Log", f"Latest {len(entries)} record(s):\n{summary}"
         )
 
     def handle_health_scan(_payload: dict[str, Any] | None) -> ActionResponse:
@@ -255,20 +212,14 @@ def register_all_actions(
         )
         if rep.issues:
             detail = f"{metrics}\nFindings:\n" + "\n".join(f"- {i}" for i in rep.issues)
-            return format_rei_response("health_scan", Emotion.WARNING, "Device Health Scan", detail)
-        return format_rei_response(
-            "health_scan",
-            Emotion.HAPPY,
-            "Device Health Scan",
+            return rei_response("health_scan", "Device Health Scan", detail, warning=True)
+        return rei_response("health_scan", "Device Health Scan",
             f"{metrics}\nAll monitored health indicators are within nominal bounds.",
         )
 
     def handle_clean_temp(_payload: dict[str, Any] | None) -> ActionResponse:
         res = backend.clean_temp_files()
-        return format_rei_response(
-            "clean_temp",
-            Emotion.HAPPY,
-            "Temp Files Cleanup",
+        return rei_response("clean_temp", "Temp Files Cleanup",
             f"Removed {res.removed_files} item(s), freed {res.freed_mb} MB "
             f"({res.skipped_locked} locked item(s) skipped safely).",
         )
@@ -282,7 +233,7 @@ def register_all_actions(
     def handle_ram_consumers(_payload: dict[str, Any] | None) -> ActionResponse:
         top = backend.get_top_ram_processes(limit=4)
         detail = "\n".join(f"- {name}: {mb:.1f} MB" for name, mb in top) if top else "No process data."
-        return format_rei_response("ram_consumers", Emotion.HAPPY, "Top RAM Consumers", detail, success=True)
+        return rei_response("ram_consumers", "Top RAM Consumers", detail, success=True)
 
     def handle_process_kill(payload: dict[str, Any] | None) -> ActionResponse:
         raw_pid = (payload or {}).get("pid", 0)
@@ -292,9 +243,7 @@ def register_all_actions(
         except (TypeError, ValueError):
             pid = 0
         if pid <= 0:
-            return format_rei_response(
-                "process_kill", Emotion.WARNING, "End Process", "Invalid process PID.", success=False
-            )
+            return rei_response("process_kill", "End Process", "Invalid process PID.", success=False, warning=True)
         res = backend.kill_process(pid)
         return _map_command_result(
             "process_kill",
@@ -311,28 +260,21 @@ def register_all_actions(
     def handle_disk_scan(payload: dict[str, Any] | None) -> ActionResponse:
         roots = list((payload or {}).get("roots", []))
         if not roots:
-            return format_rei_response(
-                "disk_scan", Emotion.IDLE, "Large File Finder", "No scan path specified.", success=False
+            return rei_response("disk_scan", "Large File Finder", "No scan path specified.", success=False
             )
         items = backend.find_largest_files(roots, limit=12)
         if not items:
-            return format_rei_response(
-                "disk_scan", Emotion.IDLE, "Large File Finder", "No files found in the selected scope."
-            )
+            return rei_response("disk_scan", "Large File Finder", "No files found in the selected scope."
+            , emotion=Emotion.IDLE)
         label = ", ".join(roots) if len(roots) <= 2 else f"{len(roots)} drives"
-        return format_rei_response(
-            "disk_scan",
-            Emotion.HAPPY,
-            "Large File Finder",
+        return rei_response("disk_scan", "Large File Finder",
             f"Scanned {label}. Found top {len(items)} largest file(s) below (Open or Del):",
         )
 
     def handle_file_delete(payload: dict[str, Any] | None) -> ActionResponse:
         path = str((payload or {}).get("path", "")).strip()
         if not path:
-            return format_rei_response(
-                "file_delete", Emotion.WARNING, "Delete File", "No file path provided.", success=False
-            )
+            return rei_response("file_delete", "Delete File", "No file path provided.", success=False, warning=True)
         res = backend.delete_file(path)
         return _map_command_result("file_delete", "Delete File", res, f"Permanently deleted: {path}")
 
@@ -357,10 +299,7 @@ def register_all_actions(
         except (TypeError, ValueError):
             minutes = 0
         if minutes < 1 or minutes > 1440:
-            return format_rei_response(
-                "power_timer_shutdown",
-                Emotion.IDLE,
-                "Power Timer",
+            return rei_response("power_timer_shutdown", "Power Timer",
                 "Timer duration must be between 1 and 1440 minutes.",
                 success=False,
             )
@@ -375,13 +314,9 @@ def register_all_actions(
     def handle_power_timer_cancel_shutdown(_payload: dict[str, Any] | None) -> ActionResponse:
         res = backend.cancel_scheduled_shutdown()
         if not res.ok and res.returncode == 1116:
-            return format_rei_response(
-                "power_timer_cancel_shutdown",
-                Emotion.IDLE,
-                "Power Timer",
+            return rei_response("power_timer_cancel_shutdown", "Power Timer",
                 "No Windows shutdown was pending.",
-                success=True,
-            )
+                success=True, emotion=Emotion.IDLE)
         return _map_command_result(
             "power_timer_cancel_shutdown",
             "Power Timer",
@@ -402,9 +337,7 @@ def register_all_actions(
         name = str((payload or {}).get("name", "")).strip()
         profile = profiles_store.get_profile(name)
         if profile is None:
-            return format_rei_response(
-                "profile_run", Emotion.WARNING, "Quick Mode", f"Profile '{name}' was not found.", success=False
-            )
+            return rei_response("profile_run", "Quick Mode", f"Profile '{name}' was not found.", success=False, warning=True)
         steps: list[str] = []
         errors: list[str] = []
 
@@ -442,14 +375,11 @@ def register_all_actions(
 
         summary = " | ".join(steps)
         if errors:
-            return format_rei_response(
-                "profile_run",
-                Emotion.WARNING,
-                f"Mode: {profile['name']}",
-                f"{summary}\nErrors: {'; '.join(errors)}",
+            return rei_response("profile_run", f"Mode: {profile['name']}",
+                f"{summary}\nErrors: {'; '.join(errors, warning=True)}",
                 success=False,
             )
-        return format_rei_response("profile_run", Emotion.HAPPY, f"Mode: {profile['name']}", summary)
+        return rei_response("profile_run", f"Mode: {profile['name']}", summary)
 
     def handle_toggle_fast_startup(_payload: dict[str, Any] | None) -> ActionResponse:
         current = backend.get_fast_startup_enabled()
@@ -505,25 +435,25 @@ def register_all_actions(
         app_root = Path(__file__).resolve().parent.parent
         ok, msg, script_path = download_and_stage_update(url, app_root)
         if not ok or script_path is None:
-            return format_rei_response(
-                "app_update_apply", Emotion.WARNING, "Update Failed", msg, success=False
-            )
+            return rei_response("app_update_apply", "Update Failed", msg, success=False, warning=True)
         try:
             launch_staged_updater(script_path)
         except OSError as exc:
-            return format_rei_response(
-                "app_update_apply",
-                Emotion.WARNING,
-                "Update Failed",
+            return rei_response("app_update_apply", "Update Failed",
                 f"Could not launch updater process: {exc}",
-                success=False,
-            )
-        return format_rei_response(
-            "app_update_apply",
-            Emotion.HAPPY,
-            "Applying Update",
+                success=False, warning=True)
+        return rei_response("app_update_apply", "Applying Update",
             f"Update to v{ver} staged. Restarting Reistant...",
         )
+
+    def handle_app_shutdown(_payload: dict[str, Any] | None) -> ActionResponse:
+        pid = os.getpid()
+        if sys.platform == "win32":
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            subprocess.Popen(["taskkill", "/F", "/PID", str(pid)], creationflags=flags)
+        else:
+            os._exit(0)
+        return rei_response("app_shutdown", "Shutdown App", f"Terminating Reistant (PID {pid})...")
 
     registrations: list[tuple[ActionSpec, Any]] = [
         (ActionSpec("system_pulse", "System Pulse", "tools"), handle_system_pulse),
@@ -694,6 +624,17 @@ def register_all_actions(
                 confirm_body_fn=confirm_app_update,
             ),
             handle_app_update_apply,
+        ),
+        (
+            ActionSpec(
+                "app_shutdown",
+                "Shutdown App",
+                "system",
+                requires_confirm=True,
+                confirm_title="Shutdown App",
+                confirm_body="Terminate Reistant immediately via taskkill? Any unsaved background work will stop.",
+            ),
+            handle_app_shutdown,
         ),
     ]
 

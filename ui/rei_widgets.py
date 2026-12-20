@@ -68,37 +68,61 @@ class ImagePreviewDialog(QDialog):
 
 
 class SquareCropWidget(QWidget):
-    """Interactive 1:1 square cropper inside Rei's right panel."""
+    """Interactive 1:1 square cropper with mouse-wheel zoom inside Rei's right panel."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._orig = QImage()
         self._pm = QPixmap()
         self._sel = QRect(0, 0, 64, 64)
-        self._mode = ""  # "" | "move" | "resize"
+        self._mode = ""  # "" | "move" | "resize" | "pan"
         self._press_pos = QPoint()
         self._start_sel = QRect()
+        self._zoom = 1.0
+        self._pan_x = 0.0
+        self._pan_y = 0.0
+        self._start_pan = (0.0, 0.0)
         self.setMouseTracking(True)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
 
     def set_image(self, img: QImage) -> None:
         self._orig = img
+        self._zoom = 1.0
+        self._pan_x = 0.0
+        self._pan_y = 0.0
         self._pm = QPixmap.fromImage(img).scaled(
             280, 155, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
         )
         w, h = max(24, self._pm.width()), max(24, self._pm.height())
         self.setFixedSize(w, h)
-        side = max(24, int(min(w, h) * 0.8))
+        side = max(24, min(w, h))
         self._sel = QRect((w - side) // 2, (h - side) // 2, side, side)
         self.update()
+
+    def set_zoom(self, zoom: float) -> None:
+        self._zoom = max(1.0, min(4.0, float(zoom)))
+        self._clamp_pan()
+        self.update()
+
+    def _clamp_pan(self) -> None:
+        if self._zoom <= 1.0:
+            self._pan_x = 0.0
+            self._pan_y = 0.0
+            return
+        max_px = self.width() * (self._zoom - 1.0)
+        max_py = self.height() * (self._zoom - 1.0)
+        self._pan_x = max(0.0, min(self._pan_x, max_px))
+        self._pan_y = max(0.0, min(self._pan_y, max_py))
 
     def cropped_image(self) -> QImage:
         if self._orig.isNull() or self._pm.isNull():
             return self._orig
-        sx = self._orig.width() / max(1, self._pm.width())
-        sy = self._orig.height() / max(1, self._pm.height())
-        ox = max(0, int(round(self._sel.x() * sx)))
-        oy = max(0, int(round(self._sel.y() * sy)))
+        disp_w = max(1.0, self._pm.width() * self._zoom)
+        disp_h = max(1.0, self._pm.height() * self._zoom)
+        sx = self._orig.width() / disp_w
+        sy = self._orig.height() / disp_h
+        ox = max(0, int(round((self._sel.x() + self._pan_x) * sx)))
+        oy = max(0, int(round((self._sel.y() + self._pan_y) * sy)))
         oside = max(1, int(round(self._sel.width() * min(sx, sy))))
         oside = min(oside, self._orig.width() - ox, self._orig.height() - oy)
         return self._orig.copy(ox, oy, oside, oside)
@@ -110,8 +134,15 @@ class SquareCropWidget(QWidget):
         if self._pm.isNull():
             return
         p = QPainter(self)
-        p.drawPixmap(0, 0, self._pm)
-        dim = QColor(0, 0, 0, 135)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        dest = QRect(
+            int(round(-self._pan_x)),
+            int(round(-self._pan_y)),
+            int(round(self._pm.width() * self._zoom)),
+            int(round(self._pm.height() * self._zoom)),
+        )
+        p.drawPixmap(dest, self._pm)
+        dim = QColor(0, 0, 0, 95)
         w, h = self.width(), self.height()
         r = self._sel
         p.fillRect(0, 0, w, r.top(), dim)
@@ -122,13 +153,43 @@ class SquareCropWidget(QWidget):
         p.drawRect(r)
         p.fillRect(QRect(r.right() - 7, r.bottom() - 7, 8, 8), QColor(ACCENT_ORANGE))
 
+    def wheelEvent(self, event) -> None:  # type: ignore[override]
+        if self._pm.isNull():
+            return
+        delta = event.angleDelta().y()
+        if delta == 0:
+            return
+        old_zoom = self._zoom
+        factor = 1.15 if delta > 0 else (1.0 / 1.15)
+        new_zoom = max(1.0, min(4.0, old_zoom * factor))
+        if abs(new_zoom - old_zoom) < 1e-4:
+            return
+        pos = event.position()
+        ratio = new_zoom / old_zoom
+        self._pan_x = (self._pan_x + pos.x()) * ratio - pos.x()
+        self._pan_y = (self._pan_y + pos.y()) * ratio - pos.y()
+        self._zoom = new_zoom
+        self._clamp_pan()
+        self.update()
+        event.accept()
+
     def mousePressEvent(self, event) -> None:  # type: ignore[override]
+        if event.button() == Qt.MouseButton.RightButton and self._zoom > 1.0:
+            self._mode = "pan"
+            self._press_pos = event.pos()
+            self._start_pan = (self._pan_x, self._pan_y)
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
         if event.button() == Qt.MouseButton.LeftButton:
             pos = event.pos()
             if self._br_handle().contains(pos):
                 self._mode = "resize"
             elif self._sel.contains(pos):
                 self._mode = "move"
+            elif self._zoom > 1.0:
+                self._mode = "pan"
+                self._start_pan = (self._pan_x, self._pan_y)
             else:
                 self._mode = ""
             self._press_pos = pos
@@ -144,12 +205,18 @@ class SquareCropWidget(QWidget):
                 self.setCursor(Qt.CursorShape.SizeFDiagCursor)
             elif self._sel.contains(pos):
                 self.setCursor(Qt.CursorShape.OpenHandCursor)
+            elif self._zoom > 1.0:
+                self.setCursor(Qt.CursorShape.SizeAllCursor)
             else:
                 self.setCursor(Qt.CursorShape.ArrowCursor)
             return
         dx = pos.x() - self._press_pos.x()
         dy = pos.y() - self._press_pos.y()
-        if self._mode == "move":
+        if self._mode == "pan":
+            self._pan_x = self._start_pan[0] - dx
+            self._pan_y = self._start_pan[1] - dy
+            self._clamp_pan()
+        elif self._mode == "move":
             nx = max(0, min(self._start_sel.x() + dx, self.width() - self._start_sel.width()))
             ny = max(0, min(self._start_sel.y() + dy, self.height() - self._start_sel.height()))
             self._sel.moveTo(nx, ny)
@@ -162,8 +229,9 @@ class SquareCropWidget(QWidget):
         event.accept()
 
     def mouseReleaseEvent(self, event) -> None:  # type: ignore[override]
-        if event.button() == Qt.MouseButton.LeftButton:
+        if event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
             self._mode = ""
+            self.setCursor(Qt.CursorShape.ArrowCursor)
             event.accept()
             return
         super().mouseReleaseEvent(event)

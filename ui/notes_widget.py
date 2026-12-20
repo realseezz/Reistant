@@ -4,9 +4,11 @@ from datetime import datetime, timedelta, timezone
 import html
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtGui import QFont, QGuiApplication
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
+    QFontComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -18,9 +20,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.identity import format_rei_response
+from core.identity import rei_response
 from core.models import ActionResponse, Emotion
-from core.tools import NotesStore, format_note_remaining
+from core.tools import AppSettingsStore, NotesStore, format_note_remaining
 from ui.theme import (
     ACCENT_ORANGE,
     BG_DARK,
@@ -41,29 +43,40 @@ class QuickNotesWidget(QWidget):
     overlay_toggle_requested = Signal(bool)
     edit_overlay_pos_requested = Signal()
     clipboard_inspect_requested = Signal()
-    set_timing_requested = Signal(str, int, str)  # mode ("minutes"|"clock"), minutes, "HH:mm"
+    set_timing_requested = Signal(dict)
+    notes_color_pick_requested = Signal()
+
+    _UNIT_SECONDS: dict[str, int] = {"sec": 1, "min": 60, "hour": 3600, "day": 86400}
 
     def __init__(
         self,
         store: NotesStore,
         *,
+        settings: AppSettingsStore | None = None,
         overlay_enabled: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._store = store
+        self._settings = settings or AppSettingsStore()
         self._filter_mode = "all"  # all | tasks | pinned | overlay
         self._editing_id: str | None = None
         self._overlay_enabled = overlay_enabled
-        self._timing_mode = "minutes"  # "minutes" | "clock"
-        self._timing_minutes = 30
-        self._timing_hhmm = "21:00"
+        self._timing_mode = "in"  # "in" | "at"
+        self._timing_amount = 30
+        self._timing_unit = "min"
+        self._timing_date = datetime.now().strftime("%Y-%m-%d")
+        self._timing_time = "21:00"
+        self._timing_repeat = False
+        self._draft_font = self._settings.get_notes_font_family()
+        self._draft_color = self._settings.get_notes_color()
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(8)
+        root.setSpacing(6)
 
-        # Row 1: Overlay controls
+        # Section 1: Overlay
+        root.addWidget(self._section_label("Overlay"))
         top_bar = QHBoxLayout()
         top_bar.setSpacing(6)
         self._overlay_btn = make_button(self, "Notes Overlay: OFF", self._on_toggle_overlay_btn)
@@ -77,33 +90,43 @@ class QuickNotesWidget(QWidget):
         top_bar.addStretch(1)
         root.addLayout(top_bar)
 
-        # Row 2: Optional Title + Note Input + Add/Update + Cancel + Clear Done
+        # Section 2: Note (Title + Text)
+        root.addWidget(self._section_label("Note"))
         input_row = QHBoxLayout()
         input_row.setSpacing(6)
         self._title_input = QLineEdit(self)
         self._title_input.setPlaceholderText("Title (optional)...")
-        self._title_input.setFixedWidth(130)
+        self._title_input.setFixedWidth(120)
         self._title_input.returnPressed.connect(self._on_submit_note)
 
         self._input = QLineEdit(self)
         self._input.setPlaceholderText("Write a note (press Enter)...")
         self._input.returnPressed.connect(self._on_submit_note)
 
-        self._add_btn = make_button(self, "Add", self._on_submit_note, primary=True)
-        self._cancel_edit_btn = make_button(self, "Cancel", self._cancel_edit)
-        self._cancel_edit_btn.hide()
-        clear_btn = make_button(self, "Clear Done", self._on_clear_done)
-
         input_row.addWidget(self._title_input)
         input_row.addWidget(self._input, 1)
-        input_row.addWidget(self._add_btn)
-        input_row.addWidget(self._cancel_edit_btn)
-        input_row.addWidget(clear_btn)
         root.addLayout(input_row)
 
-        # Row 3: Timer checkbox + Set Timing button + summary + Task toggle
-        opts_row = QHBoxLayout()
-        opts_row.setSpacing(8)
+        # Section 3: Customize (Font, Color, Timer, Task)
+        root.addWidget(self._section_label("Customize"))
+        custom_row = QHBoxLayout()
+        custom_row.setSpacing(6)
+
+        self._font_combo = QFontComboBox(self)
+        self._font_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self._font_combo.setMinimumContentsLength(10)
+        self._font_combo.setMinimumWidth(140)
+        self._font_combo.setMaximumWidth(175)
+        self._font_combo.setToolTip("Font for the note being added or edited")
+        self._font_combo.setCurrentFont(QFont(self._draft_font))
+        self._font_combo.currentFontChanged.connect(self._on_notes_font_changed)
+
+        self._color_btn = QPushButton("Color", self)
+        self._color_btn.setToolTip("Text color for the note being added or edited")
+        self._color_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._color_btn.clicked.connect(self.notes_color_pick_requested.emit)
+        self._sync_notes_color_btn()
+
         self._timer_chk = QCheckBox("Timer", self)
         self._timer_chk.toggled.connect(self._on_timer_chk_toggled)
 
@@ -118,12 +141,29 @@ class QuickNotesWidget(QWidget):
         self._task_chk.setChecked(True)
         self._task_chk.setToolTip("Show completion checkbox on this note")
 
-        opts_row.addWidget(self._timer_chk)
-        opts_row.addWidget(self._set_timing_btn)
-        opts_row.addWidget(self._timing_summary)
-        opts_row.addStretch(1)
-        opts_row.addWidget(self._task_chk)
-        root.addLayout(opts_row)
+        custom_row.addWidget(self._font_combo)
+        custom_row.addWidget(self._color_btn)
+        custom_row.addWidget(self._timer_chk)
+        custom_row.addWidget(self._set_timing_btn)
+        custom_row.addWidget(self._timing_summary)
+        custom_row.addWidget(self._task_chk)
+        custom_row.addStretch(1)
+        root.addLayout(custom_row)
+
+        # Row 4: Add / Cancel / Clear Done / Reset Settings
+        actions_row = QHBoxLayout()
+        actions_row.setSpacing(6)
+        self._add_btn = make_button(self, "Add", self._on_submit_note, primary=True)
+        self._cancel_edit_btn = make_button(self, "Cancel", self._cancel_edit)
+        self._cancel_edit_btn.hide()
+        clear_btn = make_button(self, "Clear Done", self._on_clear_done)
+        reset_btn = make_button(self, "Reset Settings", self._reset_note_settings)
+        actions_row.addWidget(self._add_btn)
+        actions_row.addWidget(self._cancel_edit_btn)
+        actions_row.addWidget(clear_btn)
+        actions_row.addWidget(reset_btn)
+        actions_row.addStretch(1)
+        root.addLayout(actions_row)
 
         # Row 4: Search + Filter pills
         filter_row = QHBoxLayout()
@@ -190,6 +230,64 @@ class QuickNotesWidget(QWidget):
         self._update_filter_styles()
         self.refresh_notes()
 
+    def _section_label(self, text: str) -> QLabel:
+        lbl = QLabel(text, self)
+        lbl.setStyleSheet(
+            f"color: {TEXT_MUTED}; font-size: 11px; font-weight: 700; padding-top: 2px; background: transparent;"
+        )
+        return lbl
+
+    def _on_notes_font_changed(self, font: QFont) -> None:
+        family = font.family().strip() or "Segoe UI"
+        self._draft_font = family
+        self._settings.set_notes_font_family(family)
+
+    def _sync_notes_color_btn(self) -> None:
+        col = self._draft_color
+        swatch = col if col else TEXT_PRIMARY
+        self._color_btn.setStyleSheet(
+            f"""
+            QPushButton {{
+                background-color: {BG_PANEL};
+                color: {swatch};
+                border: 1px solid {BORDER_SUBTLE};
+                border-left: 5px solid {swatch};
+                border-radius: 6px;
+                padding: 6px 10px;
+                font-weight: 600;
+            }}
+            QPushButton:hover {{ border-color: {ACCENT_ORANGE}; }}
+            """
+        )
+
+    def apply_notes_color(self, color: str) -> None:
+        self._draft_color = color.strip()
+        self._settings.set_notes_color(self._draft_color)
+        self._sync_notes_color_btn()
+
+    def current_draft_color(self) -> str:
+        return self._draft_color
+
+    def _reset_note_settings(self) -> None:
+        self._draft_font = "Segoe UI"
+        self._draft_color = ""
+        self._settings.set_notes_font_family("Segoe UI")
+        self._settings.set_notes_color("")
+        self._font_combo.blockSignals(True)
+        self._font_combo.setCurrentFont(QFont("Segoe UI"))
+        self._font_combo.blockSignals(False)
+        self._sync_notes_color_btn()
+
+        self._timing_mode = "in"
+        self._timing_amount = 30
+        self._timing_unit = "min"
+        self._timing_date = datetime.now().strftime("%Y-%m-%d")
+        self._timing_time = "21:00"
+        self._timing_repeat = False
+        self._timer_chk.setChecked(False)
+        self._task_chk.setChecked(True)
+        self._update_timing_summary()
+
     def set_overlay_toggle_state(self, enabled: bool) -> None:
         self._overlay_enabled = bool(enabled)
         self._overlay_btn.setText("Notes Overlay: ON" if self._overlay_enabled else "Notes Overlay: OFF")
@@ -202,12 +300,33 @@ class QuickNotesWidget(QWidget):
         self._update_timing_summary()
 
     def _on_request_timing(self) -> None:
-        self.set_timing_requested.emit(self._timing_mode, self._timing_minutes, self._timing_hhmm)
+        self.set_timing_requested.emit(
+            {
+                "mode": self._timing_mode,
+                "amount": self._timing_amount,
+                "unit": self._timing_unit,
+                "date": self._timing_date,
+                "time": self._timing_time,
+                "repeat": self._timing_repeat,
+            }
+        )
 
-    def set_timing_spec(self, mode: str, minutes: int, hhmm: str) -> None:
-        self._timing_mode = "clock" if mode == "clock" else "minutes"
-        self._timing_minutes = max(1, min(1440, int(minutes)))
-        self._timing_hhmm = hhmm.strip() or "21:00"
+    def set_timing_spec(
+        self,
+        mode: str,
+        *,
+        amount: int = 30,
+        unit: str = "min",
+        date_str: str = "",
+        time_str: str = "21:00",
+        repeat: bool = False,
+    ) -> None:
+        self._timing_mode = "at" if mode == "at" else "in"
+        self._timing_amount = max(1, min(999999, int(amount)))
+        self._timing_unit = unit if unit in self._UNIT_SECONDS else "min"
+        self._timing_date = date_str.strip() or datetime.now().strftime("%Y-%m-%d")
+        self._timing_time = time_str.strip() or "21:00"
+        self._timing_repeat = bool(repeat)
         if not self._timer_chk.isChecked():
             self._timer_chk.setChecked(True)
         self._update_timing_summary()
@@ -217,30 +336,31 @@ class QuickNotesWidget(QWidget):
             self._timing_summary.setText("No timer")
             self._timing_summary.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px;")
             return
-        label = (
-            f"At {self._timing_hhmm}"
-            if self._timing_mode == "clock"
-            else f"In {self._timing_minutes} min"
-        )
+        if self._timing_mode == "at":
+            label = f"At {self._timing_date} {self._timing_time}"
+        else:
+            label = f"In {self._timing_amount} {self._timing_unit}"
+        if self._timing_repeat:
+            label += " (Repeat)"
         self._timing_summary.setText(label)
         self._timing_summary.setStyleSheet(f"color: {ACCENT_ORANGE}; font-size: 11px; font-weight: 600;")
 
-    def _compute_due_at(self) -> str:
+    def _compute_timing_values(self) -> tuple[str, int]:
         if not self._timer_chk.isChecked():
-            return ""
+            return "", 0
         now_utc = datetime.now(timezone.utc)
-        if self._timing_mode == "minutes":
-            return (now_utc + timedelta(minutes=self._timing_minutes)).isoformat(timespec="seconds")
+        if self._timing_mode == "in":
+            secs = self._timing_amount * self._UNIT_SECONDS.get(self._timing_unit, 60)
+            due_iso = (now_utc + timedelta(seconds=secs)).isoformat(timespec="seconds")
+            return due_iso, (secs if self._timing_repeat else 0)
         try:
-            hh_s, mm_s = self._timing_hhmm.split(":", 1)
-            hh, mm = int(hh_s), int(mm_s)
+            yy, mo, dd = (int(p) for p in self._timing_date.split("-", 2))
+            hh, mm = (int(p) for p in self._timing_time.split(":", 1))
+            local_tz = datetime.now().astimezone().tzinfo
+            due_local = datetime(yy, mo, dd, hh, mm, 0, tzinfo=local_tz)
         except (ValueError, AttributeError):
-            return ""
-        now_local = datetime.now().astimezone()
-        due_local = now_local.replace(hour=hh, minute=mm, second=0, microsecond=0)
-        if due_local <= now_local:
-            due_local += timedelta(days=1)
-        return due_local.astimezone(timezone.utc).isoformat(timespec="seconds")
+            return "", 0
+        return due_local.astimezone(timezone.utc).isoformat(timespec="seconds"), (86400 if self._timing_repeat else 0)
 
     def _set_filter(self, mode: str) -> None:
         self._filter_mode = mode
@@ -318,9 +438,12 @@ class QuickNotesWidget(QWidget):
         rem_txt, is_due = format_note_remaining(due_at) if not done else ("", False)
 
         row = QFrame(self._list_host)
+        item_color = str(entry.get("color", "")).strip()
+        item_font = str(entry.get("font_family", "")).strip() or "Segoe UI"
         border_col = ACCENT_ORANGE if (pinned or is_due) else BORDER_SUBTLE
+        left_accent = f"border-left: 3px solid {item_color};" if item_color else ""
         row.setStyleSheet(
-            f"QFrame {{ background-color: {BG_PANEL}; border: 1px solid {border_col}; border-radius: 6px; }}"
+            f"QFrame {{ background-color: {BG_PANEL}; border: 1px solid {border_col}; {left_accent} border-radius: 6px; }}"
         )
         lay = QHBoxLayout(row)
         lay.setContentsMargins(8, 5, 6, 5)
@@ -341,16 +464,20 @@ class QuickNotesWidget(QWidget):
         display = f"<b>{esc_title}</b>: {esc_preview}" if title else esc_preview
         if rem_txt:
             badge_col = "#F59E0B" if is_due else ACCENT_ORANGE
-            display += f' <span style="color:{badge_col}; font-weight:700;">[{html.escape(rem_txt)}]</span>'
+            rep_tag = " (R)" if int(entry.get("repeat_seconds", 0) or 0) > 0 else ""
+            display += f' <span style="color:{badge_col}; font-weight:700;">[{html.escape(rem_txt)}{rep_tag}]</span>'
 
         lbl = QLabel(display, row)
         lbl.setTextFormat(Qt.TextFormat.RichText)
         lbl.setWordWrap(True)
         lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         lbl.setToolTip(text[:400])
-        color = TEXT_MUTED if (is_task and done) else TEXT_PRIMARY
+        color = TEXT_MUTED if (is_task and done) else (item_color or TEXT_PRIMARY)
         strike = "text-decoration: line-through;" if (is_task and done) else ""
-        lbl.setStyleSheet(f"border: none; color: {color}; font-size: 12px; {strike}")
+        font_family = html.escape(item_font)
+        lbl.setStyleSheet(
+            f"border: none; color: {color}; font-family: '{font_family}'; font-size: 12px; {strike}"
+        )
         lay.addWidget(lbl, 1)
 
         pin_btn = self._small_action_btn("Pinned" if pinned else "Pin", active=pinned, tip="Pin to top of list")
@@ -426,16 +553,24 @@ class QuickNotesWidget(QWidget):
         self._input.setText(str(entry.get("text", "")))
         self._task_chk.setChecked(bool(entry.get("is_task", True)))
         due_str = str(entry.get("due_at", "")).strip()
+        self._timing_repeat = int(entry.get("repeat_seconds", 0) or 0) > 0
         if due_str:
             try:
                 due_local = datetime.fromisoformat(due_str).astimezone()
-                self._timing_mode = "clock"
-                self._timing_hhmm = f"{due_local.hour:02d}:{due_local.minute:02d}"
+                self._timing_mode = "at"
+                self._timing_date = due_local.strftime("%Y-%m-%d")
+                self._timing_time = f"{due_local.hour:02d}:{due_local.minute:02d}"
                 self._timer_chk.setChecked(True)
             except ValueError:
                 self._timer_chk.setChecked(False)
         else:
             self._timer_chk.setChecked(False)
+        self._draft_font = str(entry.get("font_family", "")).strip() or self._settings.get_notes_font_family()
+        self._draft_color = str(entry.get("color", "")).strip()
+        self._font_combo.blockSignals(True)
+        self._font_combo.setCurrentFont(QFont(self._draft_font))
+        self._font_combo.blockSignals(False)
+        self._sync_notes_color_btn()
         self._update_timing_summary()
         self._add_btn.setText("Update")
         self._cancel_edit_btn.show()
@@ -456,10 +591,7 @@ class QuickNotesWidget(QWidget):
         is_task = self._task_chk.isChecked()
         if not text:
             def _empty() -> ActionResponse:
-                return format_rei_response(
-                    "note_add",
-                    Emotion.IDLE,
-                    "Notes & Snippets",
+                return rei_response("note_add", "Notes & Snippets",
                     "Note text cannot be empty.",
                     success=False,
                 )
@@ -467,7 +599,9 @@ class QuickNotesWidget(QWidget):
             self.local_op_requested.emit("note_add", _empty)
             return
 
-        due_at = self._compute_due_at()
+        due_at, repeat_seconds = self._compute_timing_values()
+        draft_font = self._draft_font
+        draft_color = self._draft_color
         editing_id = self._editing_id
         pin_default = self._filter_mode == "pinned"
         ov_default = self._filter_mode == "overlay"
@@ -480,6 +614,9 @@ class QuickNotesWidget(QWidget):
                     text=text,
                     is_task=is_task,
                     due_at=due_at,
+                    repeat_seconds=repeat_seconds,
+                    font_family=draft_font,
+                    color=draft_color,
                 )
                 msg = f"Updated '{title or text[:40]}'."
                 self._cancel_edit()
@@ -491,6 +628,9 @@ class QuickNotesWidget(QWidget):
                     overlay=ov_default,
                     is_task=is_task,
                     due_at=due_at,
+                    repeat_seconds=repeat_seconds,
+                    font_family=draft_font,
+                    color=draft_color,
                 )
                 msg = f"Saved '{title or text[:40]}'."
                 self._title_input.clear()
@@ -498,7 +638,7 @@ class QuickNotesWidget(QWidget):
                 self._timer_chk.setChecked(False)
             self.refresh_notes()
             self.notes_changed.emit()
-            return format_rei_response("note_add", Emotion.HAPPY, "Notes & Snippets", msg)
+            return rei_response("note_add", "Notes & Snippets", msg)
 
         self.local_op_requested.emit("note_add", _op)
 
@@ -507,10 +647,7 @@ class QuickNotesWidget(QWidget):
             done = self._store.toggle_note(note_id)
             self.refresh_notes()
             self.notes_changed.emit()
-            return format_rei_response(
-                "note_toggle",
-                Emotion.HAPPY,
-                "Notes & Snippets",
+            return rei_response("note_toggle", "Notes & Snippets",
                 "Note marked as completed." if done else "Note marked as active.",
             )
 
@@ -521,10 +658,7 @@ class QuickNotesWidget(QWidget):
             pinned = self._store.toggle_pin(note_id)
             self.refresh_notes()
             self.notes_changed.emit()
-            return format_rei_response(
-                "note_pin",
-                Emotion.HAPPY,
-                "Notes & Snippets",
+            return rei_response("note_pin", "Notes & Snippets",
                 "Pinned to top of notes list." if pinned else "Unpinned from top.",
             )
 
@@ -535,10 +669,7 @@ class QuickNotesWidget(QWidget):
             on_ov = self._store.toggle_overlay(note_id)
             self.refresh_notes()
             self.notes_changed.emit()
-            return format_rei_response(
-                "note_overlay",
-                Emotion.HAPPY,
-                "Notes Overlay",
+            return rei_response("note_overlay", "Notes Overlay",
                 "Added note to desktop overlay." if on_ov else "Removed note from desktop overlay.",
             )
 
@@ -548,10 +679,7 @@ class QuickNotesWidget(QWidget):
         def _op() -> ActionResponse:
             QGuiApplication.clipboard().setText(text)
             label = f"'{title}'" if title else "note"
-            return format_rei_response(
-                "note_copy",
-                Emotion.HAPPY,
-                "Notes & Snippets",
+            return rei_response("note_copy", "Notes & Snippets",
                 f"Copied {label} to clipboard ({len(text)} chars).",
             )
 
@@ -564,7 +692,7 @@ class QuickNotesWidget(QWidget):
             self._store.delete_note(note_id)
             self.refresh_notes()
             self.notes_changed.emit()
-            return format_rei_response("note_delete", Emotion.IDLE, "Notes & Snippets", "Deleted note.")
+            return rei_response("note_delete", "Notes & Snippets", "Deleted note.", emotion=Emotion.IDLE)
 
         self.local_op_requested.emit("note_delete", _op)
 
@@ -574,13 +702,9 @@ class QuickNotesWidget(QWidget):
             self.refresh_notes()
             self.notes_changed.emit()
             if removed == 0:
-                return format_rei_response(
-                    "note_clear_done", Emotion.IDLE, "Notes & Snippets", "No completed tasks to clear."
-                )
-            return format_rei_response(
-                "note_clear_done",
-                Emotion.HAPPY,
-                "Notes & Snippets",
+                return rei_response("note_clear_done", "Notes & Snippets", "No completed tasks to clear."
+                , emotion=Emotion.IDLE)
+            return rei_response("note_clear_done", "Notes & Snippets",
                 f"Cleared {removed} completed task(s).",
             )
 
@@ -591,18 +715,12 @@ class QuickNotesWidget(QWidget):
             cb = QGuiApplication.clipboard()
             raw = cb.text()
             if not raw:
-                return format_rei_response(
-                    "clipboard_clean",
-                    Emotion.IDLE,
-                    "Clipboard",
+                return rei_response("clipboard_clean", "Clipboard",
                     "Clipboard contains no text to clean.",
                     success=False,
                 )
             cb.setText(raw.strip())
-            return format_rei_response(
-                "clipboard_clean",
-                Emotion.HAPPY,
-                "Clipboard",
+            return rei_response("clipboard_clean", "Clipboard",
                 "Trimmed leading and trailing whitespace from clipboard.",
             )
 
@@ -611,10 +729,7 @@ class QuickNotesWidget(QWidget):
     def _on_clear_clipboard(self) -> None:
         def _op() -> ActionResponse:
             QGuiApplication.clipboard().clear()
-            return format_rei_response(
-                "clipboard_clear",
-                Emotion.HAPPY,
-                "Clipboard",
+            return rei_response("clipboard_clear", "Clipboard",
                 "Clipboard contents cleared.",
             )
 

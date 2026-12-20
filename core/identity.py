@@ -25,17 +25,38 @@ _EMOTION_PREFIXES: dict[Emotion, str] = {
 }
 
 
+def resolve_emotion(
+    emotion: Emotion | str | None = None,
+    *,
+    success: bool = True,
+    requires_confirm: bool = False,
+    warning: bool = False,
+) -> Emotion:
+    """Centralized emotion policy: WARNING on confirm/error, HAPPY on success, IDLE on minor validation."""
+    if emotion is not None:
+        return emotion if isinstance(emotion, Emotion) else Emotion(emotion)
+    if requires_confirm or warning:
+        return Emotion.WARNING
+    return Emotion.HAPPY if success else Emotion.IDLE
+
+
 def format_rei_response(
     action_id: str,
-    emotion: Emotion | str,
+    emotion: Emotion | str | None,
     title: str,
     detail: str,
     *,
     requires_confirm: bool = False,
     success: bool = True,
+    warning: bool = False,
 ) -> ActionResponse:
     """Format an ActionResponse using Adachi Rei's mechanical, helpful tone."""
-    resolved_emotion = emotion if isinstance(emotion, Emotion) else Emotion(emotion)
+    resolved_emotion = resolve_emotion(
+        emotion,
+        success=success,
+        requires_confirm=requires_confirm,
+        warning=warning,
+    )
     prefix = _EMOTION_PREFIXES[resolved_emotion]
     clean_detail = detail.strip()
     body = f"{prefix} {clean_detail}" if clean_detail else prefix
@@ -46,6 +67,28 @@ def format_rei_response(
         body=body,
         requires_confirm=requires_confirm,
         success=success,
+    )
+
+
+def rei_response(
+    action_id: str,
+    title: str,
+    detail: str,
+    *,
+    success: bool = True,
+    requires_confirm: bool = False,
+    warning: bool = False,
+    emotion: Emotion | str | None = None,
+) -> ActionResponse:
+    """Build a standardized ActionResponse using the central emotion policy."""
+    return format_rei_response(
+        action_id,
+        emotion,
+        title,
+        detail,
+        requires_confirm=requires_confirm,
+        success=success,
+        warning=warning,
     )
 
 

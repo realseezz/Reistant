@@ -2,143 +2,89 @@
 
 from collections.abc import Callable
 import html
+from pathlib import Path
 import re
+import tempfile
 
 from PySide6.QtWidgets import QPushButton, QSizePolicy, QWidget
 
 from core.models import Emotion
 from core.tools import AppSettingsStore
 
-THEMES: dict[str, dict[str, str]] = {
-    "Rei Dark": {
-        "BG_SIDEBAR": "#08090C",
-        "BG_DARK": "#0D0F14",
-        "BG_PANEL": "#141720",
-        "BORDER_SUBTLE": "#262B38",
-        "TEXT_PRIMARY": "#FF6B2B",
-        "TEXT_MUTED": "#B85B32",
-        "ACCENT_ORANGE": "#FF6B2B",
-        "ACCENT_HOVER": "#FF834D",
-        "BTN_HOVER": "#1F2430",
-        "PRIMARY_FG": "#111318",
-    },
-    "Rei Light": {
-        "BG_SIDEBAR": "#ECEEF3",
-        "BG_DARK": "#F6F7FA",
-        "BG_PANEL": "#FFFFFF",
-        "BORDER_SUBTLE": "#D5DCE6",
-        "TEXT_PRIMARY": "#FF6B2B",
-        "TEXT_MUTED": "#C76338",
-        "ACCENT_ORANGE": "#FF6B2B",
-        "ACCENT_HOVER": "#FF834D",
-        "BTN_HOVER": "#EAECEF",
-        "PRIMARY_FG": "#111318",
-    },
-    "Miku Blue (Dark)": {
-        "BG_SIDEBAR": "#080D10",
-        "BG_DARK": "#0D1318",
-        "BG_PANEL": "#141D24",
-        "BORDER_SUBTLE": "#233440",
-        "TEXT_PRIMARY": "#4CC9F0",
-        "TEXT_MUTED": "#389AB8",
-        "ACCENT_ORANGE": "#4CC9F0",
-        "ACCENT_HOVER": "#6FD6F5",
-        "BTN_HOVER": "#1B2933",
-        "PRIMARY_FG": "#071318",
-    },
-    "Miku Blue (Light)": {
-        "BG_SIDEBAR": "#E9F4F8",
-        "BG_DARK": "#F4FAFC",
-        "BG_PANEL": "#FFFFFF",
-        "BORDER_SUBTLE": "#CBE2EB",
-        "TEXT_PRIMARY": "#4CC9F0",
-        "TEXT_MUTED": "#42A5C4",
-        "ACCENT_ORANGE": "#4CC9F0",
-        "ACCENT_HOVER": "#6FD6F5",
-        "BTN_HOVER": "#E3F1F6",
-        "PRIMARY_FG": "#071318",
-    },
-    "Neru Yellow (Dark)": {
-        "BG_SIDEBAR": "#0C0B07",
-        "BG_DARK": "#12110B",
-        "BG_PANEL": "#1B1911",
-        "BORDER_SUBTLE": "#363220",
-        "TEXT_PRIMARY": "#FFD426",
-        "TEXT_MUTED": "#BFA026",
-        "ACCENT_ORANGE": "#FFD426",
-        "ACCENT_HOVER": "#FFE05C",
-        "BTN_HOVER": "#282518",
-        "PRIMARY_FG": "#141105",
-    },
-    "Neru Yellow (Light)": {
-        "BG_SIDEBAR": "#F5F2E4",
-        "BG_DARK": "#FBF9F1",
-        "BG_PANEL": "#FFFFFF",
-        "BORDER_SUBTLE": "#E6DFC2",
-        "TEXT_PRIMARY": "#FFD426",
-        "TEXT_MUTED": "#C9A828",
-        "ACCENT_ORANGE": "#FFD426",
-        "ACCENT_HOVER": "#FFE05C",
-        "BTN_HOVER": "#F1ECE0",
-        "PRIMARY_FG": "#141105",
-    },
-    "Teto Red (Dark)": {
-        "BG_SIDEBAR": "#0E0808",
-        "BG_DARK": "#140D0D",
-        "BG_PANEL": "#1E1313",
-        "BORDER_SUBTLE": "#382121",
-        "TEXT_PRIMARY": "#F02424",
-        "TEXT_MUTED": "#B52828",
-        "ACCENT_ORANGE": "#F02424",
-        "ACCENT_HOVER": "#F54C4C",
-        "BTN_HOVER": "#2C1B1B",
-        "PRIMARY_FG": "#FFFFFF",
-    },
-    "Teto Red (Light)": {
-        "BG_SIDEBAR": "#F6EAEA",
-        "BG_DARK": "#FCF5F5",
-        "BG_PANEL": "#FFFFFF",
-        "BORDER_SUBTLE": "#E6CCCC",
-        "TEXT_PRIMARY": "#F02424",
-        "TEXT_MUTED": "#C43333",
-        "ACCENT_ORANGE": "#F02424",
-        "ACCENT_HOVER": "#F54C4C",
-        "BTN_HOVER": "#F3E4E4",
-        "PRIMARY_FG": "#FFFFFF",
-    },
-    "Gumi Green (Dark)": {
-        "BG_SIDEBAR": "#080D08",
-        "BG_DARK": "#0D140D",
-        "BG_PANEL": "#141F14",
-        "BORDER_SUBTLE": "#263B25",
-        "TEXT_PRIMARY": "#84E15A",
-        "TEXT_MUTED": "#63A844",
-        "ACCENT_ORANGE": "#84E15A",
-        "ACCENT_HOVER": "#9EE87C",
-        "BTN_HOVER": "#1D2D1C",
-        "PRIMARY_FG": "#0B1508",
-    },
-    "Gumi Green (Light)": {
-        "BG_SIDEBAR": "#EBF4E7",
-        "BG_DARK": "#F5FAF3",
-        "BG_PANEL": "#FFFFFF",
-        "BORDER_SUBTLE": "#CEE3C6",
-        "TEXT_PRIMARY": "#84E15A",
-        "TEXT_MUTED": "#6BB849",
-        "ACCENT_ORANGE": "#84E15A",
-        "ACCENT_HOVER": "#9EE87C",
-        "BTN_HOVER": "#E4F0DF",
-        "PRIMARY_FG": "#0B1508",
-    },
+DEFAULT_THEME_NAME = "Rei Dark"
+
+REI_DARK_PALETTE: dict[str, str] = {
+    "BG_SIDEBAR": "#140F0D",
+    "BG_DARK": "#1C1512",
+    "BG_PANEL": "#261D19",
+    "BORDER_SUBTLE": "#4D3529",
+    "TEXT_PRIMARY": "#F4F4F5",
+    "TEXT_MUTED": "#D4B2A1",
+    "ACCENT_ORANGE": "#FF6B1A",
+    "ACCENT_HOVER": "#FF9B5E",
+    "BTN_HOVER": "#322620",
+    "PRIMARY_FG": "#18181B",
 }
 
-THEME_NAMES: tuple[str, ...] = tuple(THEMES.keys())
-_THEME_ALIASES = {
-    "Kasane Red (Dark)": "Teto Red (Dark)",
-    "Kasane Red (Light)": "Teto Red (Light)",
-}
-_RAW_THEME = AppSettingsStore().get_theme()
-_ACTIVE_PALETTE = THEMES.get(_THEME_ALIASES.get(_RAW_THEME, _RAW_THEME), THEMES["Rei Dark"])
+THEME_COLOR_FIELDS: tuple[tuple[str, str], ...] = (
+    ("BG_DARK", "Main Background"),
+    ("BG_SIDEBAR", "Title Bar & Side Panel"),
+    ("BG_PANEL", "Cards & Inputs"),
+    ("BORDER_SUBTLE", "Borders & Dividers"),
+    ("TEXT_PRIMARY", "Primary Text"),
+    ("TEXT_MUTED", "Secondary Text"),
+    ("ACCENT_ORANGE", "Primary Accent"),
+    ("ACCENT_HOVER", "Hover / Secondary Accent"),
+    ("BTN_HOVER", "Button Hover Surface"),
+    ("PRIMARY_FG", "Text on Accent"),
+)
+
+THEMES: dict[str, dict[str, str]] = {DEFAULT_THEME_NAME: REI_DARK_PALETTE}
+THEME_NAMES: tuple[str, ...] = (DEFAULT_THEME_NAME,)
+
+
+def normalize_hex_color(raw: str) -> str | None:
+    """Validate and normalize '#RGB' or '#RRGGBB' hex color string."""
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if not s.startswith("#"):
+        s = f"#{s}"
+    if re.fullmatch(r"#[0-9a-fA-F]{6}", s):
+        return s.upper()
+    if re.fullmatch(r"#[0-9a-fA-F]{3}", s):
+        r, g, b = s[1], s[2], s[3]
+        return f"#{r}{r}{g}{g}{b}{b}".upper()
+    return None
+
+
+def resolve_active_palette(settings: AppSettingsStore | None = None) -> dict[str, str]:
+    """Build active theme palette from Rei Dark + saved custom theme or overrides."""
+    store = settings or AppSettingsStore()
+    pal = dict(REI_DARK_PALETTE)
+    customs = store.get_custom_themes()
+    theme_name = store.get_theme()
+    if theme_name in customs:
+        for k, v in customs[theme_name].items():
+            norm = normalize_hex_color(v)
+            if k in pal and norm:
+                pal[k] = norm
+    for k, v in store.get_theme_overrides().items():
+        norm = normalize_hex_color(v)
+        if k in pal and norm:
+            pal[k] = norm
+    return pal
+
+
+def _is_light_color(hex_color: str) -> bool:
+    norm = normalize_hex_color(hex_color) or "#1C1512"
+    r = int(norm[1:3], 16)
+    g = int(norm[3:5], 16)
+    b = int(norm[5:7], 16)
+    return (0.299 * r + 0.587 * g + 0.114 * b) > 150
+
+
+_ACTIVE_PALETTE = resolve_active_palette()
 
 BG_SIDEBAR = _ACTIVE_PALETTE["BG_SIDEBAR"]
 BG_DARK = _ACTIVE_PALETTE["BG_DARK"]
@@ -151,11 +97,12 @@ ACCENT_HOVER = _ACTIVE_PALETTE["ACCENT_HOVER"]
 BTN_HOVER = _ACTIVE_PALETTE["BTN_HOVER"]
 PRIMARY_FG = _ACTIVE_PALETTE["PRIMARY_FG"]
 
+_IS_LIGHT = _is_light_color(BG_DARK)
 EMOTION_COLORS: dict[Emotion, str] = {
     Emotion.IDLE: TEXT_MUTED,
-    Emotion.HAPPY: "#10B981" if BG_DARK.startswith("#F") else "#34D399",
+    Emotion.HAPPY: "#10B981" if _IS_LIGHT else "#34D399",
     Emotion.WORKING: ACCENT_ORANGE,
-    Emotion.WARNING: "#D97706" if BG_DARK.startswith("#F") else "#F59E0B",
+    Emotion.WARNING: "#D97706" if _IS_LIGHT else "#F59E0B",
 }
 
 _TAG_RE = re.compile(r"^\[(IDLE|DONE|WORKING|WARNING)\]\s*", re.DOTALL)
@@ -198,6 +145,21 @@ def button_qss(primary: bool = False) -> str:
             background-color: {hover};
         }}
     """
+
+
+def themed_chevron_url(color: str = TEXT_MUTED) -> str:
+    """Render chevron_down.svg with the active theme color and return a QSS-safe file URL."""
+    src = Path(__file__).resolve().parent.parent / "assets" / "icons" / "chevron_down.svg"
+    if not src.exists():
+        return ""
+    norm = (normalize_hex_color(color) or "#A1A1AA").lstrip("#")
+    out = Path(tempfile.gettempdir()) / f"reistant_chevron_{norm}.svg"
+    try:
+        svg = src.read_text(encoding="utf-8").replace("currentColor", f"#{norm}")
+        out.write_text(svg, encoding="utf-8")
+        return out.resolve().as_posix()
+    except OSError:
+        return src.resolve().as_posix()
 
 
 def make_button(

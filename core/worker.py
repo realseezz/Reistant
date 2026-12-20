@@ -5,8 +5,8 @@ from typing import Any
 
 from PySide6.QtCore import QObject, QRunnable, Signal
 
-from core.identity import format_rei_response
-from core.models import ActionResponse, Emotion
+from core.identity import rei_response
+from core.models import ActionResponse
 
 
 class WorkerSignals(QObject):
@@ -36,20 +36,20 @@ class ActionWorker(QRunnable):
         try:
             result = self._fn(self._payload)
         except PermissionError as exc:
-            result = format_rei_response(
+            result = rei_response(
                 self._action_id,
-                Emotion.WARNING,
                 self._title,
                 f"Administrator privileges required or access denied: {exc}",
                 success=False,
+                warning=True,
             )
         except Exception as exc:
-            result = format_rei_response(
+            result = rei_response(
                 self._action_id,
-                Emotion.WARNING,
                 self._title,
                 f"An unexpected execution error occurred: {exc}",
                 success=False,
+                warning=True,
             )
         try:
             self.signals.finished.emit(result)
