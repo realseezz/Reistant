@@ -1,17 +1,43 @@
-MIT License
+Custom Free-to-Use Non-Commercial License
 
 Copyright (c) 2026 realseezz
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+1. Permitted Uses
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software ("Reistant" or the "Software") and associated documentation files,
+to:
+- Use the Software personally and freely, without paying a fee.
+- Create, export, modify, and share user-generated settings, presets, or
+  configuration files created within the Software, provided they do not bundle
+  the Software's core executable, source code, or custom assets.
+- Write a separate program with a similar purpose, provided it does not copy
+  or reuse the Software's source code or custom images unchanged; any use of
+  the Software's source code or custom images without change is considered a
+  copy of the Software.
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+2. Prohibited Uses
+Unless explicit written permission is obtained from the copyright holder, you
+may NOT:
+- Sell, rent, lease, license for a fee, monetize, or use the Software (in whole
+  or in part, modified or unmodified) for any commercial or financial gain.
+- Sell or commercially offer the Software in its entirety, or in a modified form
+  that keeps the Software's name and custom images unchanged while altering
+  other parts.
+- Redistribute, re-upload, or repackage the Software as a whole as a separate
+  program, whether under the same name or another name, or with original or
+  replacement assets.
 
+3. Attribution and Notices
+The above copyright notice and this permission notice must be included in all
+copies or substantial portions of the Software or its documentation where
+applicable.
+
+4. Third-Party Intellectual Property (Adachi Rei)
+This license applies strictly to the Reistant software source code,
+architecture, and original UI implementation. The Adachi Rei character IP
+belongs solely to Missile (みさいる) and is NOT covered by this license.
+
+5. Disclaimer of Warranty
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
 FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
@@ -19,9 +45,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
----
-
-Note: This license applies strictly to the Reistant software source code,
-architecture, and original UI implementation. The Adachi Rei character IP
-belongs to Missile (みさいる) and is not covered by this MIT License.
